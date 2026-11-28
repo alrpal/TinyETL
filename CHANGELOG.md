@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-11-28
+
 ### Added
 - **Type detection test for every source** (`tests/type_detection`): about 400 column checks of awkward values (codes with leading zeros, thousands separators, dates in many layouts, booleans in mixed case, nested values, every database type's extremes) across CSV, TSV, gzip, JSON, Excel, Parquet, Avro, SQLite, DuckDB, PostgreSQL, MySQL, SQL Server and Snowflake, and ODBC (each database table read again through `odbc://` by `test_env/odbc/run.sh`, with the Linux drivers). The database checks run against `test_env` and are skipped when it isn't running; Snowflake runs when `SNOWFLAKE_*` settings are in the environment or `.env`
 - **Detection of more text values** (README, Type Detection): scientific notation (`1.5e3`), US thousands separators (`1,234`, when every group has three digits), padded numbers (` 42 `), `TRUE`/`False`, datetimes with any number of fractional digits or a UTC offset (`2024-01-15 10:30:00.123456`, `2024-01-15 10:30:00+02:00`)
@@ -366,7 +368,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Environment variable support for secrets
 - Data transformation capabilities
 
-[Unreleased]: https://github.com/alrpal/TinyETL/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/alrpal/TinyETL/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/alrpal/TinyETL/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/alrpal/TinyETL/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/alrpal/TinyETL/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/alrpal/TinyETL/compare/v0.11.0...v0.11.1
