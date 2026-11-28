@@ -463,7 +463,19 @@ postgresql://username:password@hostname:port/schema#table_name
 tinyetl data.csv "postgresql://user:@localhost/doc#customers"
 tinyetl data.csv "postgresql://admin:@db.example.com:5432/analytics#sales_data"
 ```
-TinyETL detects CrateDB and creates decimal columns as `NUMERIC(38,10)`, since CrateDB needs a precision and scale.
+TinyETL detects CrateDB and adapts to it:
+- Decimal columns are `NUMERIC(38,10)`, since CrateDB needs a precision and scale
+- Date columns are `TIMESTAMP WITH TIME ZONE`, since CrateDB can't store `DATE`
+- JSON columns get the CrateDB type their values fit, chosen from the first batch of rows:
+  - every value an object: `OBJECT(IGNORED)`, so its keys are queryable (`meta['k']`) even when a key holds a number in one row and text in another
+  - every value an array of one element type: `ARRAY(TEXT)`, `ARRAY(BIGINT)`, `ARRAY(DOUBLE PRECISION)`, `ARRAY(BOOLEAN)`, `ARRAY(OBJECT(IGNORED))`, or nested (`ARRAY(ARRAY(BIGINT))`)
+  - anything else (`[1, "a"]`, objects in some rows and arrays in others, plain values): `TEXT` holding the JSON
+  - A later row that doesn't fit its column's type fails the load, with the column's name
+- Existing tables keep their types: values load into `OBJECT` and `ARRAY` columns a table already has
+- A load isn't a transaction (CrateDB has none), so a failed load can leave some rows behind. The table is refreshed when the load ends, so its rows are visible to the next query
+- Reading: `OBJECT` and `ARRAY` columns are JSON (so CrateDB to CrateDB keeps them), `GEO_POINT` is `(longitude,latitude)` text, `IP` is text
+
+`examples/30_cratedb` checks loading and reading against the `test_env` container.
 
 #### DuckDB
 ```bash

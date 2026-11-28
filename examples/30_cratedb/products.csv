@@ -1,0 +1,6 @@
+product_id,sku,name,price,in_stock,added_on,updated_at,weight_kg
+1,00451,Espresso cup,4.50,true,2024-01-15,2024-01-15 10:30:00,0.2
+2,00452,"Mug, large",12,TRUE,2024-02-29,2024-03-01T08:00:00Z,0.45
+3,10077,Café au lait bowl,"1,299.99",false,2024-03-10,2024-03-10 23:59:59,
+4,20001,"Teapot ""classic""",-3.25,False,,2024-04-01 00:00:00,1.1
+5,00007,Sugar tongs,0.10,,2024-05-05,,0.05

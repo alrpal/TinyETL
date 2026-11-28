@@ -3,14 +3,20 @@ use chrono::TimeZone;
 use futures_util::StreamExt;
 use rust_decimal::Decimal;
 use sqlx::{
-    postgres::{PgConnectOptions, PgTypeInfo, PgTypeKind, PgValueFormat, PgValueRef},
-    Column, Executor, PgPool, Row as SqlxRow, Statement, TypeInfo, ValueRef,
+    pool::PoolConnection,
+    postgres::{PgConnectOptions, PgConnection, PgTypeInfo, PgTypeKind, PgValueFormat, PgValueRef},
+    Column, Executor, PgPool, Postgres, Row as SqlxRow, Statement, TypeInfo, ValueRef,
 };
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Mutex;
 
 use crate::{
-    connectors::{row_stream::RowStream, Source, Target},
+    connectors::{
+        cratedb::{self, ColumnKind},
+        row_stream::RowStream,
+        Source, Target,
+    },
     schema::{Column as SchemaColumn, DataType, Row, Schema, Value},
     Result, TinyEtlError,
 };
@@ -104,24 +110,39 @@ impl Source for PostgresSource {
         // Column types are the declared ones, from the statement's description, in the result's
         // column order: a column of NULLs, a numeric too wide for a Decimal or an empty table
         // still gets its type
-        let described = pool
+        let to_column = |column: &sqlx::postgres::PgColumn| SchemaColumn {
+            name: column.name().to_string(),
+            data_type: data_type(column.type_info()),
+            nullable: true,
+        };
+        let prepared = pool
             .prepare(sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(
                 query.clone(),
             )))
-            .await
-            .map_err(|e| {
-                TinyEtlError::DataTransfer(format!("Failed to fetch sample data: {}", e))
-            })?;
+            .await;
+        let columns = match prepared {
+            Ok(described) => described.columns().iter().map(to_column).collect(),
+            // CrateDB rejects the catalog query sqlx's prepare runs (`row()` over pg_attribute):
+            // take the types from the first row's description instead, which an empty table
+            // doesn't have
+            Err(prepare_error) => {
+                match sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
+                    .fetch_optional(pool)
+                    .await
+                {
+                    Ok(Some(row)) => row.columns().iter().map(to_column).collect(),
+                    Ok(None) => Vec::new(),
+                    Err(_) => {
+                        return Err(TinyEtlError::DataTransfer(format!(
+                            "Failed to fetch sample data: {}",
+                            prepare_error
+                        )))
+                    }
+                }
+            }
+        };
         let mut schema = Schema {
-            columns: described
-                .columns()
-                .iter()
-                .map(|column| SchemaColumn {
-                    name: column.name().to_string(),
-                    data_type: data_type(column.type_info()),
-                    nullable: true,
-                })
-                .collect(),
+            columns,
             estimated_rows: None,
             primary_key_candidate: None,
         };
@@ -410,6 +431,15 @@ fn binary_value(info: &PgTypeInfo, bytes: &[u8]) -> Value {
                 .join(":"),
         )),
         "BIT" | "VARBIT" => bit_text(bytes).map(Value::String),
+        // Two float8s, as PostgreSQL writes a point: `(x,y)` (CrateDB's geo_point is longitude,
+        // latitude)
+        "POINT" => be(bytes, 0).zip(be(bytes, 8)).map(|(x, y)| {
+            Value::String(format!(
+                "({},{})",
+                f64::from_be_bytes(x),
+                f64::from_be_bytes(y)
+            ))
+        }),
         _ => None,
     };
     // Text types (TEXT, VARCHAR, CHAR, NAME, XML, citext, ...) send their text; any other
@@ -631,6 +661,25 @@ fn json_of(value: Value, info: &PgTypeInfo) -> serde_json::Value {
     }
 }
 
+/// The connection a load writes through
+enum Load {
+    /// PostgreSQL: one transaction, committed in finalize; dropped without a commit (the
+    /// transfer failed), it rolls back
+    Transaction(sqlx::Transaction<'static, Postgres>),
+    /// CrateDB has no transactions (and sqlx's BEGIN fails on it): each statement takes effect
+    /// as it runs, so a failed load can leave some rows behind
+    Connection(PoolConnection<Postgres>),
+}
+
+impl Load {
+    fn connection(&mut self) -> &mut PgConnection {
+        match self {
+            Load::Transaction(tx) => tx,
+            Load::Connection(conn) => conn,
+        }
+    }
+}
+
 pub struct PostgresTarget {
     connection_string: String,
     pool: Option<PgPool>,
@@ -638,14 +687,86 @@ pub struct PostgresTarget {
     schema: Option<Schema>,
     /// The server is CrateDB, which speaks the Postgres protocol
     cratedb: bool,
-    /// The load's transaction, begun at the first write and committed in finalize. Dropped
-    /// without a commit (the transfer failed), it rolls back. Mutex only for Sync.
-    tx: Option<Mutex<sqlx::Transaction<'static, sqlx::Postgres>>>,
+    /// The load's connection, opened at the first write. Mutex only for Sync.
+    tx: Option<Mutex<Load>>,
     /// truncate() was called: empty the table inside the load's transaction
     truncate_table: Option<String>,
+    /// CrateDB: the table is created with the first batch, whose values choose the types of
+    /// its JSON columns (OBJECT, ARRAY or TEXT)
+    pending_create: bool,
+    /// CrateDB: the table's OBJECT and ARRAY columns, which receive JSON differently
+    crate_columns: HashMap<String, ColumnKind>,
 }
 
 impl PostgresTarget {
+    /// CREATE TABLE IF NOT EXISTS for the schema. On CrateDB, `rows` choose the JSON columns'
+    /// types, and the table's column types are read back (it may have existed already).
+    async fn create(&mut self, rows: &[Row]) -> Result<()> {
+        let pool = self
+            .pool
+            .clone()
+            .ok_or_else(|| TinyEtlError::Connection("Not connected".to_string()))?;
+        let table = self
+            .table_name
+            .clone()
+            .ok_or_else(|| TinyEtlError::Configuration("Table not created".to_string()))?;
+        let schema = self
+            .schema
+            .as_ref()
+            .ok_or_else(|| TinyEtlError::Configuration("Schema not set".to_string()))?;
+
+        let column_defs: Vec<String> = schema
+            .columns
+            .iter()
+            .map(|col| {
+                let col_type = if self.cratedb && col.data_type == DataType::Json {
+                    cratedb::json_column_type(rows.iter().filter_map(
+                        |row| match row.get(&col.name) {
+                            Some(Value::Json(j)) => Some(j),
+                            _ => None,
+                        },
+                    ))
+                } else {
+                    Self::column_type(&col.data_type, self.cratedb).to_string()
+                };
+                let nullable = if col.nullable { "" } else { " NOT NULL" };
+                format!("\"{}\" {}{}", col.name, col_type, nullable)
+            })
+            .collect();
+        let create_sql = format!(
+            "CREATE TABLE IF NOT EXISTS {} ({})",
+            qualified(&table),
+            column_defs.join(", ")
+        );
+        sqlx::query(sqlx::AssertSqlSafe(create_sql.as_str()))
+            .execute(&pool)
+            .await
+            .map_err(|e| TinyEtlError::DataTransfer(format!("Failed to create table: {}", e)))?;
+
+        if self.cratedb {
+            let (schema_name, table_name) = match table.split_once('.') {
+                Some((s, t)) => (Some(s), t),
+                None => (None, table.as_str()),
+            };
+            let columns: Vec<(String, String)> = sqlx::query_as(
+                "SELECT column_name, data_type FROM information_schema.columns \
+                 WHERE table_name = $1 AND table_schema = COALESCE($2, current_schema())",
+            )
+            .bind(table_name)
+            .bind(schema_name)
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| {
+                TinyEtlError::DataTransfer(format!("Failed to read the table's columns: {}", e))
+            })?;
+            self.crate_columns = columns
+                .into_iter()
+                .map(|(name, data_type)| (name, ColumnKind::from_data_type(&data_type)))
+                .collect();
+        }
+        Ok(())
+    }
+
     /// Open the load's transaction (once), emptying the table first if --truncate was given.
     async fn begin(&mut self) -> Result<()> {
         if self.tx.is_some() {
@@ -655,9 +776,15 @@ impl PostgresTarget {
             .pool
             .as_ref()
             .ok_or_else(|| TinyEtlError::Connection("Not connected".to_string()))?;
-        let mut tx = pool.begin().await.map_err(|e| {
-            TinyEtlError::DataTransfer(format!("Failed to start a transaction: {}", e))
-        })?;
+        let mut tx = if self.cratedb {
+            Load::Connection(pool.acquire().await.map_err(|e| {
+                TinyEtlError::Connection(format!("Failed to get a connection: {}", e))
+            })?)
+        } else {
+            Load::Transaction(pool.begin().await.map_err(|e| {
+                TinyEtlError::DataTransfer(format!("Failed to start a transaction: {}", e))
+            })?)
+        };
         if let Some(table) = self.truncate_table.take() {
             // CrateDB's DELETE only sees refreshed rows (about once a second), so rows loaded
             // just before would survive it
@@ -666,7 +793,7 @@ impl PostgresTarget {
                     "REFRESH TABLE {}",
                     qualified(&table)
                 )))
-                .execute(&mut *tx)
+                .execute(tx.connection())
                 .await
                 .map_err(|e| {
                     TinyEtlError::DataTransfer(format!("Failed to refresh table: {}", e))
@@ -679,7 +806,7 @@ impl PostgresTarget {
                 format!("TRUNCATE TABLE {}", qualified(&table))
             };
             sqlx::query(sqlx::AssertSqlSafe(sql))
-                .execute(&mut *tx)
+                .execute(tx.connection())
                 .await
                 .map_err(|e| {
                     TinyEtlError::DataTransfer(format!("Failed to truncate table: {}", e))
@@ -701,6 +828,8 @@ impl PostgresTarget {
             // CrateDB can't store DATE columns
             DataType::Date if !cratedb => "DATE",
             DataType::Date | DataType::DateTime => "TIMESTAMP WITH TIME ZONE",
+            // CrateDB has no JSONB; its JSON columns are typed from their values (`create`)
+            DataType::Json if cratedb => "TEXT",
             DataType::Json => "JSONB", // PostgreSQL native JSON type
             DataType::Null => "TEXT",  // Default to TEXT for null columns
         }
@@ -729,6 +858,8 @@ impl PostgresTarget {
             cratedb: false,
             tx: None,
             truncate_table: None,
+            pending_create: false,
+            crate_columns: HashMap::new(),
         })
     }
 }
@@ -763,11 +894,6 @@ impl Target for PostgresTarget {
     }
 
     async fn create_table(&mut self, table_name: &str, schema: &Schema) -> Result<()> {
-        let pool = self
-            .pool
-            .as_ref()
-            .ok_or_else(|| TinyEtlError::Connection("Not connected".to_string()))?;
-
         // Determine the actual table name to use
         let actual_table_name = if table_name.is_empty() {
             self.table_name
@@ -781,36 +907,23 @@ impl Target for PostgresTarget {
         self.table_name = Some(actual_table_name.clone());
         self.schema = Some(schema.clone());
 
-        let mut create_sql = format!(
-            "CREATE TABLE IF NOT EXISTS {} (",
-            qualified(&actual_table_name)
-        );
-
-        let column_defs: Vec<String> = schema
-            .columns
-            .iter()
-            .map(|col| {
-                let pg_type = Self::column_type(&col.data_type, self.cratedb);
-
-                let nullable = if col.nullable { "" } else { " NOT NULL" };
-                format!("\"{}\" {}{}", col.name, pg_type, nullable)
-            })
-            .collect();
-
-        create_sql.push_str(&column_defs.join(", "));
-        create_sql.push(')');
-
-        sqlx::query(sqlx::AssertSqlSafe(create_sql.as_str()))
-            .execute(pool)
-            .await
-            .map_err(|e| TinyEtlError::DataTransfer(format!("Failed to create table: {}", e)))?;
-
-        Ok(())
+        // CrateDB: a new table's JSON columns are typed from their values, so it's created
+        // with the first batch
+        let has_json = schema.columns.iter().any(|c| c.data_type == DataType::Json);
+        if self.cratedb && has_json && !self.exists(&actual_table_name).await? {
+            self.pending_create = true;
+            return Ok(());
+        }
+        self.create(&[]).await
     }
 
     async fn write_batch(&mut self, rows: &[Row]) -> Result<usize> {
         if rows.is_empty() {
             return Ok(0);
+        }
+        if self.pending_create {
+            self.create(rows).await?;
+            self.pending_create = false;
         }
         self.begin().await?;
         // Taken out while the batch is written; a failure drops it, which rolls back
@@ -838,6 +951,18 @@ impl Target for PostgresTarget {
             .map(|c| format!("\"{}\"", c.name))
             .collect();
 
+        // CrateDB OBJECT and ARRAY columns take JSON text, an array wrapped in an object
+        let kinds: Vec<ColumnKind> = schema
+            .columns
+            .iter()
+            .map(|c| {
+                self.crate_columns
+                    .get(&c.name)
+                    .copied()
+                    .unwrap_or(ColumnKind::Other)
+            })
+            .collect();
+
         let mut total_written = 0;
 
         // Process in chunks to avoid parameter limit (PostgreSQL has 65535 parameter limit)
@@ -851,9 +976,10 @@ impl Target for PostgresTarget {
             let mut param_count = 1;
 
             for _ in 0..chunk.len() {
-                let row_placeholders: Vec<String> = (0..schema.columns.len())
-                    .map(|_| {
-                        let p = format!("${}", param_count);
+                let row_placeholders: Vec<String> = kinds
+                    .iter()
+                    .map(|kind| {
+                        let p = kind.placeholder(param_count);
                         param_count += 1;
                         p
                     })
@@ -877,9 +1003,38 @@ impl Target for PostgresTarget {
             // (Postgres: "invalid byte sequence for encoding UTF8: 0x00").
             // A Date column is DATE (TIMESTAMPTZ on CrateDB) and gets dates
             let dates = !self.cratedb;
+            // A Json column is TEXT on CrateDB and gets the JSON's text
+            let json_text = self.cratedb;
             for (offset, row) in chunk.iter().enumerate() {
-                for col in &schema.columns {
+                for (col, kind) in schema.columns.iter().zip(&kinds) {
                     let value = row.get(&col.name).unwrap_or(&Value::Null);
+                    if *kind != ColumnKind::Other {
+                        let json = match value {
+                            Value::Null => None,
+                            Value::Json(j) => Some(j.clone()),
+                            Value::String(s) => serde_json::from_str(s).ok(),
+                            _ => None,
+                        };
+                        query = match json {
+                            Some(j) => query.bind(Some(kind.param(&j))),
+                            None if matches!(value, Value::Null) => query.bind(None::<String>),
+                            None => {
+                                return Err(TinyEtlError::DataValidation(format!(
+                                    "Column '{}' is a CrateDB {} column but row {} of this \
+                                     batch has the value {:?}, which isn't JSON",
+                                    col.name,
+                                    if *kind == ColumnKind::Array {
+                                        "ARRAY"
+                                    } else {
+                                        "OBJECT"
+                                    },
+                                    total_written + offset + 1,
+                                    value
+                                )));
+                            }
+                        };
+                        continue;
+                    }
                     query = match (&col.data_type, value) {
                         (DataType::Date, Value::Null) if dates => {
                             query.bind(None::<chrono::NaiveDate>)
@@ -890,7 +1045,19 @@ impl Target for PostgresTarget {
                         (DataType::Date | DataType::DateTime, Value::Null) => {
                             query.bind(None::<chrono::DateTime<chrono::Utc>>)
                         }
+                        // CrateDB misreads NUMERIC's binary form below 1 (0.2 fails with
+                        // "Character  ..."): it gets the decimal's text, which it casts exactly
+                        (DataType::Decimal, Value::Null) if self.cratedb => {
+                            query.bind(None::<String>)
+                        }
+                        (DataType::Decimal, Value::Decimal(d)) if self.cratedb => {
+                            query.bind(d.to_string())
+                        }
                         (DataType::Decimal, Value::Null) => query.bind(None::<Decimal>),
+                        (DataType::Json, Value::Null) if json_text => query.bind(None::<String>),
+                        (DataType::Json, Value::Json(j)) if json_text => {
+                            query.bind(j.to_string().replace('\0', ""))
+                        }
                         (DataType::Json, Value::Null) => query.bind(None::<serde_json::Value>),
                         (_, Value::Null) => query.bind(None::<String>),
                         (DataType::Integer, Value::Integer(i)) => query.bind(*i),
@@ -917,7 +1084,7 @@ impl Target for PostgresTarget {
                 }
             }
 
-            query.execute(&mut *tx).await.map_err(|e| {
+            query.execute(tx.connection()).await.map_err(|e| {
                 TinyEtlError::DataTransfer(format!("Failed to insert batch: {}", e))
             })?;
 
@@ -929,15 +1096,39 @@ impl Target for PostgresTarget {
     }
 
     async fn finalize(&mut self) -> Result<()> {
+        // No rows came: the table still gets created
+        if self.pending_create {
+            self.create(&[]).await?;
+            self.pending_create = false;
+        }
         // A --truncate with no rows to load still has to empty the table
         if self.truncate_table.is_some() {
             self.begin().await?;
         }
-        if let Some(tx) = self.tx.take() {
-            let tx = tx.into_inner().unwrap_or_else(|e| e.into_inner());
-            tx.commit().await.map_err(|e| {
+        match self
+            .tx
+            .take()
+            .map(|tx| tx.into_inner().unwrap_or_else(|e| e.into_inner()))
+        {
+            Some(Load::Transaction(tx)) => tx.commit().await.map_err(|e| {
                 TinyEtlError::DataTransfer(format!("Failed to commit the load: {}", e))
-            })?;
+            })?,
+            // CrateDB shows new rows to queries only after a refresh (about once a second):
+            // refresh now, so whatever reads the table next sees every row
+            Some(Load::Connection(mut conn)) => {
+                if let Some(table) = &self.table_name {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "REFRESH TABLE {}",
+                        qualified(table)
+                    )))
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| {
+                        TinyEtlError::DataTransfer(format!("Failed to refresh table: {}", e))
+                    })?;
+                }
+            }
+            None => {}
         }
         Ok(())
     }
@@ -953,8 +1144,9 @@ impl Target for PostgresTarget {
             Some((schema, table)) => (Some(schema), table),
             None => (None, table_name),
         };
+        // `SELECT 1`, not `SELECT *`: CrateDB rejects an EXISTS subquery with several columns
         let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT * FROM information_schema.tables \
+            "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
              WHERE table_name = $1 AND table_schema = COALESCE($2, current_schema()))",
         )
         .bind(table)
@@ -1230,6 +1422,7 @@ mod tests {
             "BIGINT"
         );
         assert_eq!(PostgresTarget::column_type(&DataType::Json, false), "JSONB");
+        assert_eq!(PostgresTarget::column_type(&DataType::Json, true), "TEXT");
         // CrateDB can't store DATE columns
         assert_eq!(PostgresTarget::column_type(&DataType::Date, false), "DATE");
         assert_eq!(

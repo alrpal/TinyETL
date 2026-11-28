@@ -9,6 +9,7 @@ This Docker Compose setup provides database and HTTP server instances for testin
 | PostgreSQL  | 5432  | testdb           | testuser | testpass |
 | MySQL       | 3306  | testdb           | testuser | testpass |
 | MongoDB     | 27017 | testdb           | testuser | testpass |
+| CrateDB     | 5433 (PostgreSQL protocol), 4200 (HTTP) | schema `doc` | crate | (none) |
 | HTTP Server | 8680  | Test API         | testuser | testpass / test-bearer-token-12345 |
 
 ## Quick Start
@@ -38,6 +39,9 @@ tinyetl source.csv "postgres://testuser:testpass@localhost:5432/testdb#employees
 
 # MySQL
 tinyetl source.csv "mysql://testuser:testpass@localhost:3306/testdb#employees"
+
+# CrateDB (examples/30_cratedb; its admin UI is at http://localhost:4200)
+tinyetl source.csv "postgresql://crate:@localhost:5433/doc#employees"
 
 # SQLite (for comparison)
 tinyetl source.csv "sqlite://./test.db#employees"

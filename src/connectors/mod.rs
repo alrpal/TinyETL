@@ -1,6 +1,7 @@
 mod arrow_values;
 pub mod avro;
 pub mod compressed;
+mod cratedb;
 pub mod csv;
 #[cfg(test)]
 mod db_contract;

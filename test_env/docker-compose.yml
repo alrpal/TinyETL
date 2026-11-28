@@ -83,6 +83,27 @@ services:
       retries: 5
       start_period: 90s
 
+  cratedb:
+    image: crate:5.10
+    container_name: tinyetl-cratedb
+    # Single node, small heap: CrateDB speaks the PostgreSQL protocol on 5432 (mapped to 5433,
+    # since postgres has 5432) and serves its HTTP SQL endpoint on 4200. The disk threshold is
+    # off so a nearly full Docker disk doesn't stop it creating tables.
+    command: ["crate", "-Cdiscovery.type=single-node", "-Ccluster.routing.allocation.disk.threshold_enabled=false"]
+    environment:
+      CRATE_HEAP_SIZE: 512m
+    ports:
+      - "4200:4200"
+      - "5433:5432"
+    volumes:
+      - cratedb_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4200/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
   http-server:
     build:
       context: ./http-server
@@ -107,6 +128,7 @@ volumes:
   mysql_data:
   mongodb_data:
   mssql_data:
+  cratedb_data:
 
 networks:
   default:
