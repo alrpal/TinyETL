@@ -96,6 +96,14 @@ pub struct Cli {
     /// Show only warnings and errors: no progress logs or progress bar
     #[arg(long, short = 'q')]
     pub quiet: bool,
+
+    /// Add a column NAME with each record's position in the source (1, 2, ...)
+    #[arg(long, value_name = "NAME")]
+    pub row_number: Option<String>,
+
+    /// Add a column with the same text in every row, repeatable (e.g. _file_id=42)
+    #[arg(long = "add-column", value_name = "NAME=VALUE", value_parser = parse_key_value)]
+    pub add_columns: Vec<(String, String)>,
 }
 
 #[derive(Subcommand)]
@@ -196,6 +204,14 @@ pub enum Commands {
         /// Show only warnings and errors: no progress logs or progress bar
         #[arg(long, short = 'q')]
         quiet: bool,
+
+        /// Add a column NAME with each record's position in the source (1, 2, ...)
+        #[arg(long, value_name = "NAME")]
+        row_number: Option<String>,
+
+        /// Add a column with the same text in every row, repeatable (e.g. _file_id=42)
+        #[arg(long = "add-column", value_name = "NAME=VALUE", value_parser = parse_key_value)]
+        add_columns: Vec<(String, String)>,
     },
 }
 
@@ -277,6 +293,8 @@ impl From<Cli> for Config {
             target_options: cli.target_options.into_iter().collect(),
             summary: cli.summary,
             quiet: cli.quiet,
+            row_number: cli.row_number,
+            add_columns: cli.add_columns,
         }
     }
 }

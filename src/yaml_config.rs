@@ -48,6 +48,10 @@ target: postgres://etl:${DB_PASSWORD:-etl}@localhost/hr#employees
 # log_level: warn                      # info, warn or error
 # summary: json                        # print the result or error as JSON on stdout
 # quiet: true                          # no progress output, only warnings and errors
+# row_number: _row_num                 # add each record's position in the source
+# add_columns:                         # add columns with the same text in every row
+#   _file_id: ${FILE_ID}
+#   _loaded_at: ${LOADED_AT}
 
 # Lua transform: one assignment per line (or separated by ";"). Every column
 # is kept; each line adds or replaces one, and can use the ones before it.
@@ -110,6 +114,12 @@ pub struct YamlConfig {
     /// Only warnings and errors: no progress logs or progress bar
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet: Option<bool>,
+    /// Add a column with each record's position in the source, named this
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_number: Option<String>,
+    /// Add columns with the same text in every row, in the order given
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_columns: Option<AddColumns>,
     /// Accepted for older files; has no effect
     #[serde(default, skip_serializing)]
     pub skip_existing: Option<bool>,
@@ -140,6 +150,44 @@ pub struct OptionsConfig {
     pub transform: Option<Transform>,
     pub transform_file: Option<String>,
     pub source_type: Option<String>,
+}
+
+/// The `add_columns` key: `{ name: value, ... }`, kept in order. Values may be strings,
+/// numbers or booleans; each becomes text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddColumns(pub Vec<(String, String)>);
+
+impl Serialize for AddColumns {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, value) in &self.0 {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for AddColumns {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mapping = serde_yaml::Mapping::deserialize(deserializer)?;
+        let text = |value: &serde_yaml::Value| match value {
+            serde_yaml::Value::String(s) => Some(s.clone()),
+            serde_yaml::Value::Number(n) => Some(n.to_string()),
+            serde_yaml::Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        };
+        mapping
+            .iter()
+            .map(|(name, value)| match (name.as_str(), text(value)) {
+                (Some(name), Some(value)) => Ok((name.to_string(), value)),
+                _ => Err(de::Error::custom(
+                    "add_columns maps column names to text, numbers or booleans",
+                )),
+            })
+            .collect::<Result<_, _>>()
+            .map(AddColumns)
+    }
 }
 
 /// The `transform` key: Lua assignments as a string, or `{ type: script|inline|file|none, value }`
@@ -198,6 +246,8 @@ impl YamlConfig {
             sql: config.sql,
             summary: config.summary,
             quiet: Some(config.quiet).filter(|q| *q),
+            row_number: config.row_number,
+            add_columns: Some(AddColumns(config.add_columns)).filter(|a| !a.0.is_empty()),
             skip_existing: None,
             options: None,
         }
@@ -286,6 +336,14 @@ impl YamlConfig {
             target_options: substitute_env_vars_in_map(&self.target.options)?,
             summary: self.summary,
             quiet: self.quiet.unwrap_or(false),
+            row_number: self.row_number,
+            add_columns: self
+                .add_columns
+                .map(|a| a.0)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, value)| Ok((name, substitute_env_vars(&value)?)))
+                .collect::<Result<_, Box<dyn std::error::Error>>>()?,
         })
     }
 }
@@ -470,6 +528,32 @@ mod tests {
         let yaml = YamlConfig::from_config(config).to_yaml_string().unwrap();
         assert!(yaml.contains("all_text: true"), "{}", yaml);
         assert!(!yaml.contains("infer_schema"), "{}", yaml);
+    }
+
+    #[test]
+    fn test_lineage_columns() {
+        std::env::set_var("TINYETL_TEST_FILE_ID", "f-9");
+        let config = load(
+            "source: a.csv\ntarget: b.db\nrow_number: _row_num\nadd_columns:\n  \
+             _z: ${TINYETL_TEST_FILE_ID}\n  _a: 7\n  _m: true\n",
+        )
+        .unwrap();
+        assert_eq!(config.row_number.as_deref(), Some("_row_num"));
+        let pair = |n: &str, v: &str| (n.to_string(), v.to_string());
+        assert_eq!(
+            config.add_columns,
+            [pair("_z", "f-9"), pair("_a", "7"), pair("_m", "true")],
+            "in the order written"
+        );
+        let yaml = YamlConfig::from_config(config).to_yaml_string().unwrap();
+        assert!(
+            yaml.contains(
+                "row_number: _row_num\nadd_columns:\n  _z: f-9\n  _a: '7'\n  _m: 'true'\n"
+            ),
+            "{}",
+            yaml
+        );
+        assert!(load("source: a\ntarget: b\nadd_columns:\n  x: [1]\n").is_err());
     }
 
     #[test]

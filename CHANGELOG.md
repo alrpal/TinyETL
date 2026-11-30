@@ -9,10 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **`--summary json`** (YAML `summary: json`): one line of JSON on stdout when the run ends: status, rows read / written / filtered, the target table, its columns and types, and the duration. A failed run prints `status: "error"` with the stage that failed (`config`, `source_connect`, `read`, `validate`, `write`, ...) and the error. Logs move to stderr, so stdout holds only the result (README, Scripting: Summary and Exit Codes)
-- **Exit codes by cause**: 2 for settings (flags, the job file, unknown options), 3 for the source side (reading, schema file checks, transforms), 4 for the target side (writing, committing). Before, every failure exited with 1
+- **Exit codes by cause**: 2 for settings (flags, the job file, unknown options, any configuration error found while running), 3 for the source side (reading, schema file checks, transforms), 4 for the target side (writing, committing). Before, every failure exited with 1
 - **`--quiet` / `-q`** (YAML `quiet: true`): no progress logs or progress bar; warnings and errors still show
 - **`--all-text`** (YAML `all_text: true`): every column as text, with no type detection, for any source. CSV text is kept exactly as written (leading zeros, `+` signs, separators, date layouts, surrounding spaces) and empty fields are NULL; typed values (JSON numbers, Excel cells, database columns) become their text, dates as `2024-01-15`. A schema file still types the columns it lists (README, All-Text Mode)
-- `examples/31_summary_json`, `examples/32_all_text`
+- **Lineage columns**: `--row-number NAME` adds each record's position in the source (numbered as read, so filters and SQL keep the source positions); `--add-column NAME=VALUE` (repeatable) adds a column with the same text in every row. YAML `row_number:` and `add_columns:` (README, Lineage Columns)
+- `examples/31_summary_json`, `examples/32_all_text`, `examples/33_lineage_columns`
 
 ### Changed
 - Passwords in connection strings are shown as `***` in logs and in the summary

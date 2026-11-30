@@ -29,6 +29,10 @@ pub struct Config {
     pub summary: Option<SummaryFormat>,
     /// Hide progress: info logs and the progress bar (warnings and errors still show)
     pub quiet: bool,
+    /// Add a column with each record's position in the source (1, 2, ...), named this
+    pub row_number: Option<String>,
+    /// Add these columns, in order, with the same text in every row
+    pub add_columns: Vec<(String, String)>,
 }
 
 impl Default for Config {
@@ -54,6 +58,8 @@ impl Default for Config {
             target_options: HashMap::new(),
             summary: None,
             quiet: false,
+            row_number: None,
+            add_columns: Vec::new(),
         }
     }
 }

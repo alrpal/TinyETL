@@ -9,6 +9,7 @@ mod db_contract;
 pub mod duckdb;
 pub mod excel;
 pub mod json;
+pub mod lineage;
 pub mod mssql;
 pub mod mysql;
 pub mod odbc;

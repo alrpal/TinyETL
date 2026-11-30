@@ -223,6 +223,8 @@ fn handle_generate_config(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         target_options,
         summary,
         quiet,
+        row_number,
+        add_columns,
     }) = cli.command
     {
         let transform_config = determine_transform_config(&transform_file, &transform);
@@ -248,6 +250,8 @@ fn handle_generate_config(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             target_options: target_options.into_iter().collect(),
             summary,
             quiet,
+            row_number,
+            add_columns,
         };
 
         let yaml_config = YamlConfig::from_config(config);

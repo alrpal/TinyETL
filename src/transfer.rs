@@ -160,7 +160,7 @@ impl TransferEngine {
         mut target: Box<dyn Target>,
     ) -> std::result::Result<TransferStats, TransferFailure> {
         let mut progress = Progress {
-            stage: Stage::SourceConnect,
+            stage: Stage::Config,
             rows_written: 0,
         };
         match Self::run(config, source, target.as_mut(), &mut progress).await {
@@ -169,8 +169,14 @@ impl TransferEngine {
                 if let Err(e) = target.abort().await {
                     warn!("Couldn't undo the failed load: {}", e);
                 }
+                // A settings mistake found on the way (an unknown sheet, a column name that
+                // clashes) is reported as one, whichever stage found it
+                let stage = match error {
+                    TinyEtlError::Configuration(_) | TinyEtlError::Config(_) => Stage::Config,
+                    _ => progress.stage,
+                };
                 Err(TransferFailure {
-                    stage: progress.stage,
+                    stage,
                     error,
                     rows_written: progress.rows_written,
                 })
@@ -187,9 +193,22 @@ impl TransferEngine {
         let start_time = Instant::now();
 
         // --all-text: every column as text, as read
-        let mut source = if config.all_text {
+        let source = if config.all_text {
             info!("→ All columns as text (no type detection)");
             Box::new(crate::connectors::all_text::AllTextSource::new(source)) as Box<dyn Source>
+        } else {
+            source
+        };
+        // Lineage columns, after the text conversion so a row number stays a number
+        let mut source = if crate::connectors::lineage::LineageSource::is_needed(
+            &config.row_number,
+            &config.add_columns,
+        ) {
+            Box::new(crate::connectors::lineage::LineageSource::new(
+                source,
+                config.row_number.clone(),
+                config.add_columns.clone(),
+            )?) as Box<dyn Source>
         } else {
             source
         };
@@ -1135,6 +1154,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_settings_mistakes_are_config_errors() {
+        let (target, _log) = RecordingTarget::new(false, true);
+        let mut config = config("t.db#t");
+        config.add_columns = vec![("name".to_string(), "x".to_string())];
+        let failure = TransferEngine::execute(
+            &config,
+            Box::new(FakeSource::new(ID_NAME, id_rows(3))),
+            Box::new(target),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.stage, Stage::Config);
+        assert_eq!(failure.stage.exit_code(), 2);
+        assert!(failure.to_string().contains("already has a column 'name'"));
+    }
+
+    #[tokio::test]
     async fn test_failed_validation_is_its_own_stage() {
         let dir = tempfile::tempdir().unwrap();
         let schema_path = dir.path().join("schema.yaml");
@@ -1180,7 +1216,9 @@ mod tests {
         assert_eq!(stats.total_rows, 13);
         assert_eq!(stats.rows_filtered, 12);
         assert_eq!(stats.table, "people");
-        let names: Vec<&str> = stats.columns.iter().map(|c| c.name.as_str()).collect();
+        // (a Lua transform's output columns come in no set order)
+        let mut names: Vec<&str> = stats.columns.iter().map(|c| c.name.as_str()).collect();
+        names.sort();
         assert_eq!(names, ["id", "name"]);
     }
 

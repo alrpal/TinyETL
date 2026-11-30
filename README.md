@@ -163,6 +163,8 @@ Options:
       --target-option <KEY=VALUE>  Target option, repeatable (e.g. delimiter=|); the same keys as `options:` in YAML
       --summary <FORMAT>           Print the result (or the error) as one JSON object on stdout; logs go to stderr
   -q, --quiet                      Show only warnings and errors: no progress logs or progress bar
+      --row-number <NAME>          Add a column NAME with each record's position in the source (1, 2, ...)
+      --add-column <NAME=VALUE>    Add a column with the same text in every row, repeatable (e.g. _file_id=42)
   -h, --help                       Print help
   -V, --version                    Print version
 ```
@@ -691,7 +693,7 @@ A failed run prints the same kind of object, with the stage that failed:
 |-----------|---------|--------|
 | 0 | Success | |
 | 1 | Another error | |
-| 2 | Settings: flags, the job file, an unknown option, a missing secret | `config` |
+| 2 | Settings: flags, the job file, an unknown option, a missing secret, an unknown sheet, an added column whose name the source already has | `config` |
 | 3 | The source: opening or reading it, schema inference, schema file checks, a transform | `source_connect`, `schema`, `read`, `validate`, `transform` |
 | 4 | The target: opening it, creating or writing the table, committing | `target_connect`, `write`, `commit` |
 
@@ -700,6 +702,29 @@ Command-line usage errors from the argument parser (an unknown flag) also exit w
 **A failed load changes nothing.** Each run loads in one transaction: if it fails, the rows it wrote are rolled back, a table it created is removed, and with `--truncate` the old rows stay. On SQLite, DuckDB, PostgreSQL and SQL Server the `CREATE TABLE` is part of the transaction; on MySQL, Snowflake and ODBC, where creating a table commits at once, TinyETL drops the table it created. CrateDB has no transactions: a table the run created is dropped, but rows written into an existing table before the failure stay. File targets (CSV, JSON, Parquet, Avro, Excel) write to a temporary file that replaces the target only when the run succeeds.
 
 `--quiet` (`-q`) hides the progress logs and the progress bar, with or without `--summary`; warnings and errors still show on stderr. Connection strings in logs and in the summary have their passwords replaced by `***`.
+
+### Lineage Columns
+
+To record where each row came from, add columns as the rows are loaded:
+
+```bash
+tinyetl orders.csv "warehouse.duckdb#orders" \
+  --row-number _row_num \
+  --add-column _file_id=batch-0042 \
+  --add-column _loaded_at=2026-11-30T12:00:00Z
+```
+
+- `--row-number NAME` (YAML `row_number: NAME`): an integer column with each record's position in the source, 1 for the first record after the header. A quoted CSV field over several lines is still one record. Rows are numbered as they're read, so a Lua filter or `--sql` keeps the source positions.
+- `--add-column NAME=VALUE`, repeatable (YAML `add_columns:`, a map kept in order): a column with the same text in every row. A [schema file](#schema-files) can give it a type, e.g. `_loaded_at` as `datetime`.
+
+The added columns come after the source's columns and are never NULL. A name the source already has is an error (exit 2). With `--all-text` the row number stays an integer.
+
+```yaml
+row_number: _row_num
+add_columns:
+  _file_id: ${FILE_ID}
+  _loaded_at: ${LOADED_AT}
+```
 
 ## Data Transformations
 
@@ -1158,6 +1183,10 @@ target: postgres://etl:${DB_PASSWORD:-etl}@localhost/hr#employees
 # log_level: warn                      # info, warn or error
 # summary: json                        # print the result or error as JSON on stdout
 # quiet: true                          # no progress output, only warnings and errors
+# row_number: _row_num                 # add each record's position in the source
+# add_columns:                         # add columns with the same text in every row
+#   _file_id: ${FILE_ID}
+#   _loaded_at: ${LOADED_AT}
 
 # Lua transform: one assignment per line (or separated by ";"). Every column
 # is kept; each line adds or replaces one, and can use the ones before it.
