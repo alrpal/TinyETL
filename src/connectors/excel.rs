@@ -12,13 +12,17 @@ use std::path::PathBuf;
 use crate::{
     connectors::{Source, Target},
     date_parser::DateParser,
-    schema::{Row, Schema, SchemaInferer, Value},
+    schema::{Column, DataType, Row, Schema, SchemaInferer, Value},
     Result, TinyEtlError,
 };
 
 /// Source options (`--source-option`): `header_row`, the 1-based sheet row that holds the
-/// column names (rows above it are skipped; by default the first row with a value)
-pub const OPTIONS: &[&str] = &["header_row"];
+/// column names (rows above it are skipped; by default the first row with a value), and
+/// `mode`: `table` (the default) or `grid`, one row per non-empty cell
+pub const OPTIONS: &[&str] = &["header_row", "mode"];
+
+/// The columns of grid mode, in order
+const GRID_COLUMNS: [&str; 5] = ["sheet", "row_num", "col_num", "value", "cell_type"];
 
 /// File extensions read as spreadsheets.
 const READ_EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xlsb", "xls", "ods"];
@@ -101,16 +105,8 @@ fn cell_value(cell: &Data) -> Value {
         }
         Data::String(s) => Value::String(s.clone()),
         Data::Bool(b) => Value::Boolean(*b),
-        Data::DateTime(dt) if dt.is_duration() => {
-            // A time span (e.g. [h]:mm:ss); keep it readable as text
-            let secs = (dt.as_f64() * 86_400.0).round() as i64;
-            Value::String(format!(
-                "{}:{:02}:{:02}",
-                secs / 3600,
-                (secs % 3600) / 60,
-                secs % 60
-            ))
-        }
+        // A time span (e.g. [h]:mm:ss); keep it readable as text
+        Data::DateTime(dt) if dt.is_duration() => Value::String(duration_text(dt.as_f64())),
         Data::DateTime(dt) => match dt.as_datetime() {
             Some(naive) => Value::Date(Utc.from_utc_datetime(&naive)),
             None => Value::String(dt.as_f64().to_string()),
@@ -122,11 +118,73 @@ fn cell_value(cell: &Data) -> Value {
     }
 }
 
+/// A duration in days as `h:mm:ss`
+fn duration_text(days: f64) -> String {
+    let secs = (days * 86_400.0).round() as i64;
+    format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+/// A number as text: whole numbers without a decimal point, others in their shortest form
+fn number_text(f: f64) -> String {
+    if f.fract() == 0.0 && f.abs() < MAX_EXACT_INTEGER as f64 {
+        format!("{}", f as i64)
+    } else {
+        format!("{}", f)
+    }
+}
+
+/// A cell in grid mode: its value as text and its type, or `None` for an empty cell.
+/// A formula cell is its value as Excel last calculated it.
+fn grid_cell(cell: &Data) -> Option<(String, &'static str)> {
+    Some(match cell {
+        Data::Empty => return None,
+        Data::String(s) if s.is_empty() => return None,
+        Data::String(s) => (s.clone(), "string"),
+        Data::Int(i) => (i.to_string(), "number"),
+        Data::Float(f) => (number_text(*f), "number"),
+        Data::Bool(b) => (b.to_string(), "boolean"),
+        Data::Error(e) => (e.to_string(), "error"),
+        Data::DateTime(dt) if dt.is_duration() => (duration_text(dt.as_f64()), "duration"),
+        Data::DateTime(dt) => match dt.as_datetime() {
+            Some(at) if at.time() == NaiveTime::MIN => (at.format("%Y-%m-%d").to_string(), "date"),
+            Some(at) => (at.format("%Y-%m-%dT%H:%M:%S%.f").to_string(), "date"),
+            None => (number_text(dt.as_f64()), "number"),
+        },
+        Data::DateTimeIso(s) => (s.clone(), "date"),
+        Data::DurationIso(s) => (s.clone(), "duration"),
+    })
+}
+
+/// A sheet's merged regions. Only `.xlsx`/`.xlsm` and `.xls` list them; in the other formats
+/// a merged region's covered cells are read as empty.
+fn merged_regions<RS: std::io::Read + std::io::Seek>(
+    workbook: &mut calamine::Sheets<RS>,
+    sheet: &str,
+) -> Result<Vec<calamine::Dimensions>> {
+    let regions = match workbook {
+        calamine::Sheets::Xlsx(xlsx) => xlsx
+            .merge_cells_by_sheet_name(sheet)
+            .map_err(|e| e.to_string()),
+        calamine::Sheets::Xls(xls) => xls
+            .merge_cells_by_sheet_name(sheet)
+            .map_err(|e| e.to_string()),
+        _ => Ok(Vec::new()),
+    };
+    regions.map_err(|e| {
+        TinyEtlError::DataTransfer(format!(
+            "Failed to read the merged cells of sheet '{}': {}",
+            sheet, e
+        ))
+    })
+}
+
 pub struct ExcelSource {
     file_path: PathBuf,
     sheet_name: Option<String>,
     /// The 1-based row holding the column names, from the `header_row` option
     header_row: Option<u32>,
+    /// Grid mode (`mode=grid`): one row per non-empty cell
+    grid: bool,
     headers: Vec<String>,
     rows: Vec<Row>,
     position: usize,
@@ -154,17 +212,38 @@ impl ExcelSource {
                 }
             },
         };
+        let grid = match options
+            .get("mode")
+            .map(|m| m.to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("table") => false,
+            Some("grid") => true,
+            Some(other) => {
+                return Err(TinyEtlError::Configuration(format!(
+                    "Invalid Excel mode {:?}: use table or grid",
+                    other
+                )))
+            }
+        };
+        if grid && header_row.is_some() {
+            return Err(TinyEtlError::Configuration(
+                "header_row is for mode=table; grid mode has no header".to_string(),
+            ));
+        }
         Ok(Self {
             file_path: PathBuf::from(path),
             sheet_name: sheet.map(str::to_string),
             header_row,
+            grid,
             headers: Vec::new(),
             rows: Vec::new(),
             position: 0,
         })
     }
 
-    /// Read the whole sheet (the spreadsheet libraries load a sheet at once anyway).
+    /// Read the whole sheet, or in grid mode every sheet read (the spreadsheet libraries load
+    /// a sheet at once anyway).
     fn load(&mut self) -> Result<()> {
         let mut workbook = open_workbook_auto(&self.file_path).map_err(|e| {
             TinyEtlError::Connection(format!(
@@ -184,13 +263,60 @@ impl ExcelSource {
                     sheets.join(", ")
                 )))
             }
+            // Grid mode reads every sheet; it has a column for the sheet's name
+            None if self.grid => String::new(),
             None => sheets.first().cloned().ok_or_else(|| {
                 TinyEtlError::Configuration(format!("{} has no sheets", self.file_path.display()))
             })?,
         };
-        let range = workbook.worksheet_range(&sheet).map_err(|e| {
-            TinyEtlError::DataTransfer(format!("Failed to read sheet '{}': {}", sheet, e))
-        })?;
+        let read = |workbook: &mut calamine::Sheets<_>, sheet: &str| {
+            workbook.worksheet_range(sheet).map_err(|e| {
+                TinyEtlError::DataTransfer(format!("Failed to read sheet '{}': {}", sheet, e))
+            })
+        };
+
+        if self.grid {
+            let chosen = if sheet.is_empty() {
+                sheets
+            } else {
+                vec![sheet]
+            };
+            self.headers = GRID_COLUMNS.map(str::to_string).to_vec();
+            self.rows.clear();
+            for sheet in chosen {
+                let range = read(&mut workbook, &sheet)?;
+                let merged = merged_regions(&mut workbook, &sheet)?;
+                let (first_row, first_col) = range.start().unwrap_or((0, 0));
+                for (row, col, cell) in range.used_cells() {
+                    let at = (first_row + row as u32, first_col + col as u32);
+                    // A merged region is its top-left cell, even if the file keeps others
+                    if merged
+                        .iter()
+                        .any(|m| m.contains(at.0, at.1) && m.start != at)
+                    {
+                        continue;
+                    }
+                    let Some((value, cell_type)) = grid_cell(cell) else {
+                        continue;
+                    };
+                    let number =
+                        |n: u32, offset: usize| Value::Integer(i64::from(n) + offset as i64 + 1);
+                    let values = [
+                        Value::String(sheet.clone()),
+                        number(first_row, row),
+                        number(first_col, col),
+                        Value::String(value),
+                        Value::String(cell_type.to_string()),
+                    ];
+                    self.rows
+                        .push(self.headers.iter().cloned().zip(values).collect());
+                }
+            }
+            self.position = 0;
+            return Ok(());
+        }
+
+        let range = read(&mut workbook, &sheet)?;
 
         // The range starts at the sheet's first used cell, not necessarily A1
         let first_row = range.start().map_or(0, |(row, _)| row);
@@ -250,6 +376,25 @@ impl Source for ExcelSource {
     }
 
     async fn infer_schema(&mut self, sample_size: usize) -> Result<Schema> {
+        if self.grid {
+            let integer = |name: &str| ["row_num", "col_num"].contains(&name);
+            return Ok(Schema {
+                columns: GRID_COLUMNS
+                    .iter()
+                    .map(|name| Column {
+                        name: name.to_string(),
+                        data_type: if integer(name) {
+                            DataType::Integer
+                        } else {
+                            DataType::String
+                        },
+                        nullable: false,
+                    })
+                    .collect(),
+                estimated_rows: Some(self.rows.len()),
+                primary_key_candidate: None,
+            });
+        }
         let sample = &self.rows[..self.rows.len().min(sample_size)];
         let mut schema = SchemaInferer::infer_from_rows_ordered(sample, &self.headers)?;
         schema.estimated_rows = Some(self.rows.len());
@@ -453,7 +598,6 @@ impl Target for ExcelTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{Column, DataType};
     use std::collections::HashMap;
     use std::str::FromStr;
 
@@ -687,5 +831,111 @@ mod tests {
             .to_string();
             assert!(err.contains("Invalid header_row"), "{}", err);
         }
+    }
+
+    #[tokio::test]
+    async fn test_grid_mode() {
+        use rust_xlsxwriter::{ExcelDateTime, Formula};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("grid.xlsx");
+        let mut workbook = Workbook::new();
+        let report = workbook.add_worksheet();
+        report.set_name("Report").unwrap();
+        // Nothing in row 1 or column A: numbers are the sheet's, not the range's
+        report
+            .merge_range(1, 1, 1, 3, "Title", &Format::new().set_bold())
+            .unwrap();
+        // A value left in a covered cell of the merged region, as some tools write
+        report.write_string(1, 2, "hidden").unwrap();
+        report.write_string(2, 1, "01826").unwrap();
+        report
+            .write_number_with_format(2, 2, 1299.5, &Format::new().set_num_format("$#,##0.00"))
+            .unwrap();
+        report
+            .write_formula(2, 3, Formula::new("=C3*2").set_result("2599"))
+            .unwrap();
+        report.write_boolean(3, 1, false).unwrap();
+        report.write_string(3, 2, "").unwrap();
+        report
+            .write_formula(3, 3, Formula::new("=1/0").set_result("#DIV/0!"))
+            .unwrap();
+        let day = Format::new().set_num_format("yyyy-mm-dd");
+        report
+            .write_datetime_with_format(4, 1, ExcelDateTime::from_ymd(2024, 1, 15).unwrap(), &day)
+            .unwrap();
+        let other = workbook.add_worksheet();
+        other.set_name("Other").unwrap();
+        other.write_number(0, 0, 7).unwrap();
+        workbook.save(&file).unwrap();
+
+        let grid = |sheet: &str| {
+            let path = format!("{}{}", file.display(), sheet);
+            async move {
+                let options = HashMap::from([("mode".to_string(), "grid".to_string())]);
+                let mut source = ExcelSource::with_options(&path, &options).unwrap();
+                source.connect().await.unwrap();
+                let schema = source.infer_schema(10).await.unwrap();
+                let rows = source.read_batch(100).await.unwrap();
+                let cells: Vec<String> = rows
+                    .iter()
+                    .map(|r| {
+                        let text = |name: &str| match &r[name] {
+                            Value::String(s) => s.clone(),
+                            Value::Integer(i) => i.to_string(),
+                            other => panic!("{:?}", other),
+                        };
+                        GRID_COLUMNS.map(text).join("|")
+                    })
+                    .collect();
+                (schema, cells)
+            }
+        };
+
+        let (schema, cells) = grid("").await;
+        let columns: Vec<(&str, &DataType, bool)> = schema
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), &c.data_type, c.nullable))
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                ("sheet", &DataType::String, false),
+                ("row_num", &DataType::Integer, false),
+                ("col_num", &DataType::Integer, false),
+                ("value", &DataType::String, false),
+                ("cell_type", &DataType::String, false),
+            ]
+        );
+        assert_eq!(
+            cells,
+            [
+                // The merged B2:D2 is only its top-left cell
+                "Report|2|2|Title|string",
+                "Report|3|2|01826|string",
+                // The value, not the $1,299.50 the cell shows
+                "Report|3|3|1299.5|number",
+                // A formula is the value Excel last calculated
+                "Report|3|4|2599|number",
+                "Report|4|2|false|boolean",
+                // The empty text in C4 is skipped
+                "Report|4|4|#DIV/0!|error",
+                "Report|5|2|2024-01-15|date",
+                "Other|1|1|7|number",
+            ]
+        );
+
+        // A named sheet: only that sheet
+        let (_, cells) = grid("#Other").await;
+        assert_eq!(cells, ["Other|1|1|7|number"]);
+
+        let both = HashMap::from([
+            ("mode".to_string(), "grid".to_string()),
+            ("header_row".to_string(), "2".to_string()),
+        ]);
+        assert!(ExcelSource::with_options("a.xlsx", &both).is_err());
+        let bad = HashMap::from([("mode".to_string(), "cells".to_string())]);
+        let err = ExcelSource::with_options("a.xlsx", &bad).err().unwrap();
+        assert!(err.to_string().contains("use table or grid"), "{}", err);
     }
 }

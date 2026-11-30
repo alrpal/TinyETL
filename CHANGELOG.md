@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`--union-by-name`** (YAML `union_by_name: true`): appending to a DuckDB table, add the source's columns the table lacks (`ALTER TABLE ADD COLUMN`, inside the load's transaction) (README, Several Files into One Table)
 - **Whole JSON records**: `--source-option mode=record` reads a JSON or JSON Lines source as one JSON column, `record`, holding each record (object, array or value), so new or occasional keys never change the table (README, File Formats)
 - **Excel header row**: `--source-option header_row=N` reads the table whose column names are in sheet row N, skipping a title or notes above it (README, Excel)
+- **Excel grid mode**: `--source-option mode=grid` reads a sheet as one row per non-empty cell (`sheet`, `row_num`, `col_num`, `value`, `cell_type`), for sheets that aren't one table. Formulas give their calculated values; a merged region is its top-left cell; without `#Sheet`, every sheet is read (README, Excel)
 - `examples/31_summary_json`, `examples/32_all_text`, `examples/33_lineage_columns`, `examples/34_validate_only`, `examples/35_union_by_name`, `examples/36_json_records`, `examples/37_excel_report`
 
 ### Changed

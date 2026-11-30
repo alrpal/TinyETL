@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(accepted(Role::Source, "in.jsonl", None), vec!["mode"]);
         assert_eq!(
             accepted(Role::Source, "book.xlsx#Sheet 1", None),
-            vec!["header_row"]
+            vec!["header_row", "mode"]
         );
         assert!(accepted(Role::Target, "out.xlsx", None).is_empty());
     }
