@@ -24,6 +24,9 @@ fn is_tsv(path: &str) -> bool {
 /// Endpoint options read by CSV sources and targets (see `crate::options`)
 pub const OPTIONS: &[&str] = &["delimiter", "infer_types"];
 
+/// The endpoint options a CSV target reads
+pub const TARGET_OPTIONS: &[&str] = &["delimiter"];
+
 /// The `infer_types` endpoint option (default true); false reads every column as text
 fn infer_types_option(options: &HashMap<String, String>) -> Result<bool> {
     match options.get("infer_types").map(|v| v.to_ascii_lowercase()) {

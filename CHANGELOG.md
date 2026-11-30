@@ -16,11 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`--validate-only`**: read and check the whole source without loading it; no target needed. With `--summary json`, the same result a load reports (README, Checking a File Before Loading)
 - **`--require-columns`**, **`--min-rows`**, **`--expect-rows`**: fail unless the source has these columns, at least N rows, or exactly N rows. Row counts are checked before the commit, so a load that fails them loads nothing
 - **`--union-by-name`** (YAML `union_by_name: true`): appending to a DuckDB table, add the source's columns the table lacks (`ALTER TABLE ADD COLUMN`, inside the load's transaction) (README, Several Files into One Table)
-- `examples/31_summary_json`, `examples/32_all_text`, `examples/33_lineage_columns`, `examples/34_validate_only`, `examples/35_union_by_name`
+- **Whole JSON records**: `--source-option mode=record` reads a JSON or JSON Lines source as one JSON column, `record`, holding each record (object, array or value), so new or occasional keys never change the table (README, File Formats)
+- `examples/31_summary_json`, `examples/32_all_text`, `examples/33_lineage_columns`, `examples/34_validate_only`, `examples/35_union_by_name`, `examples/36_json_records`
 
 ### Changed
 - Passwords in connection strings are shown as `***` in logs and in the summary
 - Logs are colored only when written to a terminal
+- A JSON key that first appears after the records sampled for the columns is reported with a warning (it isn't loaded); before, it was dropped silently
+- Endpoint options are checked per role: `infer_types` (CSV) and `mode` (JSON) are refused on targets, where they did nothing
 - YAML `infer_schema: false` now means `all_text: true`; it used to be accepted and ignored. The `--infer-schema` flag (which couldn't be turned off) is hidden and has no effect. Library: `Config::infer_schema` is now `Config::all_text`
 - Library: `TransferEngine::execute` returns `Result<TransferStats, TransferFailure>` (the error plus the `Stage` it happened in; `TinyEtlError: From<TransferFailure>`, so `?` still works). `TransferStats` has `rows_read`, `rows_filtered`, `nulled_values`, `table`, `columns`, `dry_run` and `estimated_rows`. `Target::abort` undoes a failed load (default: nothing)
 

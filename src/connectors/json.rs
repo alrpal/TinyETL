@@ -314,9 +314,21 @@ fn object_to_row(value: &serde_json::Value) -> Option<Row> {
     })
 }
 
+/// The endpoint options a JSON source reads
+pub const OPTIONS: &[&str] = &["mode"];
+
+/// The column of `mode=record`
+pub const RECORD_COLUMN: &str = "record";
+
 pub struct JsonSource {
     file_path: PathBuf,
     format: JsonFormat,
+    /// `mode=record`: each record whole, in one JSON column, instead of a column per key
+    record: bool,
+    /// The keys found by `infer_schema`; a later record's other keys get a warning (once)
+    known_keys: std::collections::HashSet<String>,
+    /// Records read since the file was opened, for the warning
+    records_read: usize,
     values: Option<JsonValues>,
     /// Whether rows have been read since the file was opened
     consumed: bool,
@@ -326,9 +338,34 @@ pub struct JsonSource {
 
 impl JsonSource {
     pub fn new(file_path: &str) -> Result<Self> {
+        Self::with_options(file_path, &std::collections::HashMap::new())
+    }
+
+    /// `mode`: `columns` (the default: a column per key) or `record` (one JSON column)
+    pub fn with_options(
+        file_path: &str,
+        options: &std::collections::HashMap<String, String>,
+    ) -> Result<Self> {
+        let record = match options
+            .get("mode")
+            .map(|m| m.to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("columns") => false,
+            Some("record") => true,
+            Some(other) => {
+                return Err(TinyEtlError::Configuration(format!(
+                    "Invalid JSON mode {:?}: use columns or record",
+                    other
+                )))
+            }
+        };
         let file_path = PathBuf::from(file_path);
         Ok(Self {
             format: JsonFormat::for_path(&file_path),
+            record,
+            known_keys: Default::default(),
+            records_read: 0,
             file_path,
             values: None,
             consumed: false,
@@ -359,6 +396,7 @@ impl JsonSource {
         }
         self.values = Some(values);
         self.consumed = false;
+        self.records_read = 0;
         Ok(())
     }
 }
@@ -370,6 +408,18 @@ impl Source for JsonSource {
     }
 
     async fn infer_schema(&mut self, sample_size: usize) -> Result<Schema> {
+        if self.record {
+            // Whatever the records hold, one column
+            return Ok(Schema {
+                columns: vec![Column {
+                    name: RECORD_COLUMN.to_string(),
+                    data_type: DataType::Json,
+                    nullable: true,
+                }],
+                estimated_rows: None,
+                primary_key_candidate: None,
+            });
+        }
         // Sample from a separate pass so the main reader still starts at the first record
         let mut sample = JsonValues::open(&self.file_path, self.format)?;
         let mut rows = Vec::new();
@@ -405,6 +455,7 @@ impl Source for JsonSource {
             })
             .collect();
         self.day_first = crate::connectors::csv::day_first_names(&key_order, &tallies);
+        self.known_keys = key_order.iter().cloned().collect();
         let columns = key_order
             .iter()
             .zip(&tallies)
@@ -430,7 +481,24 @@ impl Source for JsonSource {
             let Some(value) = values.next_value()? else {
                 break;
             };
-            if let Some(row) = object_to_row(&value) {
+            self.records_read += 1;
+            if self.record {
+                rows.push(Row::from([(RECORD_COLUMN.to_string(), Value::Json(value))]));
+            } else if let Some(row) = object_to_row(&value) {
+                // The columns come from the first records; a key seen only later isn't one
+                if !self.known_keys.is_empty() {
+                    for key in row.keys() {
+                        if self.known_keys.insert(key.clone()) {
+                            tracing::warn!(
+                                "JSON key '{}' first appears in record {}, after the records \
+                                 sampled for the columns, so it isn't loaded (unless a schema \
+                                 file lists it). --source-option mode=record keeps whole records",
+                                key,
+                                self.records_read
+                            );
+                        }
+                    }
+                }
                 rows.push(row);
             }
         }
@@ -641,6 +709,40 @@ impl Target for JsonTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_record_mode_keeps_every_record_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        std::fs::write(
+            &path,
+            "{\"id\":1}\n{\"id\":2,\"new\":{\"x\":[1,2]}}\n[1,2]\n\"text\"\nnull\n",
+        )
+        .unwrap();
+        let options = std::collections::HashMap::from([("mode".to_string(), "record".to_string())]);
+        let mut source = JsonSource::with_options(path.to_str().unwrap(), &options).unwrap();
+        source.connect().await.unwrap();
+        let schema = source.infer_schema(1).await.unwrap();
+        assert_eq!(schema.columns.len(), 1);
+        assert_eq!(schema.columns[0].name, "record");
+        assert_eq!(schema.columns[0].data_type, DataType::Json);
+        source.reset().await.unwrap();
+        let rows = source.read_batch(100).await.unwrap();
+        let records: Vec<&Value> = rows.iter().map(|r| &r["record"]).collect();
+        assert_eq!(
+            records,
+            [
+                &Value::Json(serde_json::json!({"id": 1})),
+                &Value::Json(serde_json::json!({"id": 2, "new": {"x": [1, 2]}})),
+                &Value::Json(serde_json::json!([1, 2])),
+                &Value::Json(serde_json::json!("text")),
+                &Value::Json(serde_json::Value::Null),
+            ]
+        );
+
+        let bad = std::collections::HashMap::from([("mode".to_string(), "rows".to_string())]);
+        assert!(JsonSource::with_options("x.json", &bad).is_err());
+    }
     use crate::schema::DataType;
     use std::io::Write;
     use tempfile::NamedTempFile;

@@ -234,6 +234,7 @@ TinyETL supports two main categories of data sources and targets:
 - **CSV** - Comma-separated values; tab, semicolon and pipe delimiters are detected, and `.tsv` files are tab-separated (see "CSV Delimiters" below)
 - **JSON** - An array of objects. A `.json` file that starts with `{` is read as objects one after another, so JSON Lines saved as `.json`, pretty-printed objects back to back and a single object all work. Nested objects and arrays are kept as JSON: a `jsonb` column in PostgreSQL, nested in JSON output, compact JSON text in CSV and Parquet
 - **JSON Lines** - One JSON object per line (`.jsonl`, `.ndjson`)
+- **Whole records** - With `--source-option mode=record`, a JSON or JSON Lines source has one JSON column, `record`, holding each record as it is, instead of a column per key. A key that appears in some records only, or that an API adds later, never changes the table or breaks a load; query the fields in the database (`record->>'id'` in PostgreSQL, `record->>'$.id'` in DuckDB). Records can be objects, arrays or plain values. The record is stored as JSON, not as the line's exact text: whitespace goes, and numbers are written in their usual form (`1.10` becomes `1.1`). Add `--row-number` and `--add-column` for lineage beside it. Without `mode=record`, the columns come from the first 1000 records, and a key that first appears later is reported with a warning and not loaded (unless a schema file lists it)
 - **Compressed files** - Add `.gz` (gzip) or `.zst` (Zstandard) to any file format: `data.csv.gz`, `events.jsonl.gz`, `trips.parquet.zst`. Sources are decompressed to a temporary file as they're read, targets are compressed when the transfer finishes. Works locally and over HTTP, SSH and S3
 - **Parquet** - Columnar storage format (written with Snappy compression)
 - **Avro** - Binary serialization format with schema evolution
@@ -347,7 +348,8 @@ Some sources and targets take options: HTTP headers and authentication, S3 crede
 
 | Endpoint | Options |
 |---|---|
-| CSV / TSV files (local, HTTP, SSH, S3, compressed) | `delimiter`, `infer_types` |
+| CSV / TSV files (local, HTTP, SSH, S3, compressed) | `delimiter`; sources also `infer_types` |
+| JSON / JSON Lines sources (local, HTTP, SSH, S3, compressed) | `mode` (`columns` or `record`) |
 | HTTP / HTTPS sources | `header.<Name>`, `auth.basic.username`, `auth.basic.password`, `auth.bearer` |
 | S3 | `region`, `endpoint`, `access_key_id`, `secret_access_key`, `session_token`, `allow_http`, `path_style` |
 | Snowflake | `private_key_path`, `private_key_passphrase`, `warehouse`, `role`, `load_method`, `stage_file_rows` |

@@ -38,9 +38,9 @@ const DATABASE_SCHEMES: &[&str] = &[
     "odbc",
 ];
 
-/// The options an endpoint accepts: those of its protocol plus those of its file format.
-/// Keys ending in `*` accept any suffix (`header.*`).
-pub fn accepted(location: &str, source_type: Option<&str>) -> Vec<&'static str> {
+/// The options an endpoint accepts: those of its protocol plus those its file format reads
+/// in this role. Keys ending in `*` accept any suffix (`header.*`).
+pub fn accepted(role: Role, location: &str, source_type: Option<&str>) -> Vec<&'static str> {
     let scheme = location.split_once("://").map(|(scheme, _)| scheme);
     let mut keys: Vec<&'static str> = Vec::new();
     match scheme {
@@ -51,7 +51,7 @@ pub fn accepted(location: &str, source_type: Option<&str>) -> Vec<&'static str> 
         _ => {}
     }
     if let Some(format) = format_of(location, source_type) {
-        keys.extend(format_options(&format));
+        keys.extend(format_options(&format, role));
     }
     keys
 }
@@ -72,9 +72,11 @@ fn format_of(location: &str, source_type: Option<&str>) -> Option<String> {
     Some(inner.to_string())
 }
 
-fn format_options(format: &str) -> &'static [&'static str] {
-    match format {
-        "csv" | "tsv" => connectors::csv::OPTIONS,
+fn format_options(format: &str, role: Role) -> &'static [&'static str] {
+    match (format, role) {
+        ("csv" | "tsv", Role::Source) => connectors::csv::OPTIONS,
+        ("csv" | "tsv", Role::Target) => connectors::csv::TARGET_OPTIONS,
+        ("json" | "jsonl" | "ndjson", Role::Source) => connectors::json::OPTIONS,
         _ => &[],
     }
 }
@@ -86,7 +88,7 @@ pub fn check(
     source_type: Option<&str>,
     options: &HashMap<String, String>,
 ) -> Result<()> {
-    let accepted = accepted(location, source_type);
+    let accepted = accepted(role, location, source_type);
     let mut unknown: Vec<&str> = options
         .keys()
         .map(String::as_str)
@@ -170,20 +172,27 @@ mod tests {
 
     #[test]
     fn test_accepted_by_location() {
-        assert_eq!(accepted("data.csv", None), vec!["delimiter", "infer_types"]);
         assert_eq!(
-            accepted("data.tsv.gz", None),
+            accepted(Role::Source, "data.csv", None),
             vec!["delimiter", "infer_types"]
         );
-        assert!(accepted("data.parquet", None).is_empty());
-        assert!(accepted("out.db#t", None).is_empty());
-        assert!(accepted("postgres://u:p@h/db#t", None).is_empty());
-        assert!(accepted("https://x.org/a.json", None).contains(&"auth.bearer"));
-        assert!(accepted("https://x.org/a.csv?x=1", None).contains(&"delimiter"));
-        assert!(accepted("https://x.org/export", Some("csv")).contains(&"delimiter"));
-        let s3 = accepted("s3://bucket/a.csv.zst", None);
+        assert_eq!(
+            accepted(Role::Source, "data.tsv.gz", None),
+            vec!["delimiter", "infer_types"]
+        );
+        assert!(accepted(Role::Source, "data.parquet", None).is_empty());
+        assert!(accepted(Role::Source, "out.db#t", None).is_empty());
+        assert!(accepted(Role::Source, "postgres://u:p@h/db#t", None).is_empty());
+        assert!(accepted(Role::Source, "https://x.org/a.json", None).contains(&"auth.bearer"));
+        assert!(accepted(Role::Source, "https://x.org/a.csv?x=1", None).contains(&"delimiter"));
+        assert!(accepted(Role::Source, "https://x.org/export", Some("csv")).contains(&"delimiter"));
+        let s3 = accepted(Role::Source, "s3://bucket/a.csv.zst", None);
         assert!(s3.contains(&"region") && s3.contains(&"delimiter"));
-        assert!(accepted("snowflake://u@acct/db/s#t", None).contains(&"warehouse"));
+        assert!(accepted(Role::Source, "snowflake://u@acct/db/s#t", None).contains(&"warehouse"));
+        // Reading options aren't accepted on a target
+        assert_eq!(accepted(Role::Target, "out.csv", None), vec!["delimiter"]);
+        assert!(accepted(Role::Target, "out.jsonl", None).is_empty());
+        assert_eq!(accepted(Role::Source, "in.jsonl", None), vec!["mode"]);
     }
 
     #[test]

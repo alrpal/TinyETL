@@ -125,7 +125,10 @@ pub fn create_source_with_options(
             options,
         )?))
     } else if connection_string.ends_with(".json") || json::is_json_lines(connection_string) {
-        Ok(Box::new(json::JsonSource::new(connection_string)?))
+        Ok(Box::new(json::JsonSource::with_options(
+            connection_string,
+            options,
+        )?))
     } else if connection_string.ends_with(".parquet") {
         Ok(Box::new(parquet::ParquetSource::new(connection_string)?))
     } else if connection_string.ends_with(".avro") {
