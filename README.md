@@ -688,7 +688,7 @@ tinyetl orders.csv "warehouse.duckdb#orders" --summary json
 ```
 
 ```json
-{"status":"ok","version":"0.14.0","source":"orders.csv","target":"warehouse.duckdb#orders","table":"orders","rows_read":1200,"rows_written":1200,"rows_filtered":0,"nulled_values":0,"columns":[{"name":"id","type":"integer","nullable":true},{"name":"code","type":"string","nullable":true}],"duration_ms":84}
+{"status":"ok","version":"0.13.0","source":"orders.csv","target":"warehouse.duckdb#orders","table":"orders","rows_read":1200,"rows_written":1200,"rows_filtered":0,"nulled_values":0,"columns":[{"name":"id","type":"integer","nullable":true},{"name":"code","type":"string","nullable":true}],"duration_ms":84}
 ```
 
 - `rows_read`: rows read from the source (with `--sql`, the query's result rows)
@@ -700,7 +700,7 @@ tinyetl orders.csv "warehouse.duckdb#orders" --summary json
 A failed run prints the same kind of object, with the stage that failed:
 
 ```json
-{"status":"error","version":"0.14.0","source":"orders.csv","target":"warehouse.duckdb#orders","stage":"validate","error":"Data validation error: Column 'code' value 'BAD' does not match pattern '^C[0-9]{4}$'","exit_code":3,"rows_written":400,"duration_ms":15}
+{"status":"error","version":"0.13.0","source":"orders.csv","target":"warehouse.duckdb#orders","stage":"validate","error":"Data validation error: Column 'code' value 'BAD' does not match pattern '^C[0-9]{4}$'","exit_code":3,"rows_written":400,"duration_ms":15}
 ```
 
 `rows_written` there counts rows written before the failure, which were then rolled back. The error also goes to stderr as `Error: ...`, as without `--summary`.

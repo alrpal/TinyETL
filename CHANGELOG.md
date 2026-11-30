@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.13.0] - 2026-11-30
 
 ### Added
 - **`--summary json`** (YAML `summary: json`): one line of JSON on stdout when the run ends: status, rows read / written / filtered, the target table, its columns and types, and the duration. A failed run prints `status: "error"` with the stage that failed (`config`, `source_connect`, `read`, `validate`, `write`, ...) and the error. Logs move to stderr, so stdout holds only the result (README, Scripting: Summary and Exit Codes)
@@ -19,29 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Whole JSON records**: `--source-option mode=record` reads a JSON or JSON Lines source as one JSON column, `record`, holding each record (object, array or value), so new or occasional keys never change the table (README, File Formats)
 - **Excel header row**: `--source-option header_row=N` reads the table whose column names are in sheet row N, skipping a title or notes above it (README, Excel)
 - **Excel grid mode**: `--source-option mode=grid` reads a sheet as one row per non-empty cell (`sheet`, `row_num`, `col_num`, `value`, `cell_type`), for sheets that aren't one table. Formulas give their calculated values; a merged region is its top-left cell; without `#Sheet`, every sheet is read (README, Excel)
-- `examples/31_summary_json`, `examples/32_all_text`, `examples/33_lineage_columns`, `examples/34_validate_only`, `examples/35_union_by_name`, `examples/36_json_records`, `examples/37_excel_report`
-
-### Changed
-- Passwords in connection strings are shown as `***` in logs and in the summary
-- Logs are colored only when written to a terminal
-- A JSON key that first appears after the records sampled for the columns is reported with a warning (it isn't loaded); before, it was dropped silently
-- Endpoint options are checked per role: `infer_types` (CSV) and `mode` (JSON) are refused on targets, where they did nothing
-- YAML `infer_schema: false` now means `all_text: true`; it used to be accepted and ignored. The `--infer-schema` flag (which couldn't be turned off) is hidden and has no effect. Library: `Config::infer_schema` is now `Config::all_text`
-- Library: `TransferEngine::execute` returns `Result<TransferStats, TransferFailure>` (the error plus the `Stage` it happened in; `TinyEtlError: From<TransferFailure>`, so `?` still works). `TransferStats` has `rows_read`, `rows_filtered`, `nulled_values`, `table`, `columns`, `dry_run` and `estimated_rows`. `Target::abort` undoes a failed load (default: nothing)
-
-### Fixed
-- **Appending to a DuckDB table wrote columns by position**: a file with the table's columns in another order had its values swapped between columns of the same type (`first,last` loaded as `last,first`), and failed on others. Rows are now written by column name; a table column the file lacks is NULL, and a file column the table lacks is an error naming it (or added with `--union-by-name`). A value that doesn't fit an existing column's type fails with the column's name instead of `Append error`
-- **A failed load into a new table left an empty table behind**: the rows were rolled back, but the `CREATE TABLE` ran before the transaction began. It now runs inside the load's transaction on SQLite, DuckDB, PostgreSQL and SQL Server; on MySQL, Snowflake, CrateDB and ODBC, where creating a table commits at once, the table is dropped again
-- **A failed run into a CSV file left a partial file**, replacing any file that was there. CSV targets now write to a temporary file that replaces the target only when the run succeeds, as the other file targets already did
-
-## [0.13.0] - 2026-11-28
-
-### Added
 - **Type detection test for every source** (`tests/type_detection`): about 400 column checks of awkward values (codes with leading zeros, thousands separators, dates in many layouts, booleans in mixed case, nested values, every database type's extremes) across CSV, TSV, gzip, JSON, Excel, Parquet, Avro, SQLite, DuckDB, PostgreSQL, MySQL, SQL Server and Snowflake, and ODBC (each database table read again through `odbc://` by `test_env/odbc/run.sh`, with the Linux drivers). The database checks run against `test_env` and are skipped when it isn't running; Snowflake runs when `SNOWFLAKE_*` settings are in the environment or `.env`
 - **Detection of more text values** (README, Type Detection): scientific notation (`1.5e3`), US thousands separators (`1,234`, when every group has three digits), padded numbers (` 42 `), `TRUE`/`False`, datetimes with any number of fractional digits or a UTC offset (`2024-01-15 10:30:00.123456`, `2024-01-15 10:30:00+02:00`)
-
 - **CrateDB `OBJECT` and `ARRAY` columns, both ways.** A JSON column loaded into CrateDB becomes `OBJECT(IGNORED)` when its values are objects, and `ARRAY(...)` of their element type when they're arrays (`ARRAY(TEXT)`, `ARRAY(BIGINT)`, `ARRAY(OBJECT(IGNORED))`, `ARRAY(ARRAY(BIGINT))`, ...), chosen from the first batch; values no one type holds stay `TEXT` holding the JSON. Loads into an existing table use its `OBJECT` and `ARRAY` columns. Reading, `OBJECT` and `ARRAY` columns are JSON, so PostgreSQL `jsonb` and arrays, JSON files, and CrateDB tables all load as CrateDB's own types
-- **`examples/30_cratedb`** and a CrateDB container in `test_env` (PostgreSQL protocol on 5433)
+- A CrateDB container in `test_env` (PostgreSQL protocol on 5433)
+- `examples/30_cratedb`, `examples/31_summary_json`, `examples/32_all_text`, `examples/33_lineage_columns`, `examples/34_validate_only`, `examples/35_union_by_name`, `examples/36_json_records`, `examples/37_excel_report`
 
 ### Changed
 - **Date columns are dates.** A column of dates (`2024-01-15`, `1/15/2024`, Excel date cells, database `DATE` columns) is a Date column, created as `DATE` in PostgreSQL, MySQL, SQL Server, DuckDB and Snowflake, as a date in Parquet and Avro, and written as `2024-01-15` in CSV and JSON. Before, every date became a timestamp (`2024-01-15T00:00:00+00:00`). Dates and datetimes together make a DateTime column
@@ -50,9 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Binary values (PostgreSQL `bytea`, MySQL `blob`/`binary`, SQL Server `varbinary`, SQLite and DuckDB `BLOB`, Parquet and Avro bytes) are read as `0x` followed by lowercase hex, everywhere (DuckDB used base64, Avro a list of numbers)
 - CSV: repeated header names get a suffix (`id`, `id_2`) and an empty one becomes `column_N`; a row with fewer fields than the header gets NULLs (was an error); a file that isn't UTF-8 is read as Windows-1252, with a warning (was an error)
 - JSON targets write a decimal as a string when a JSON number would lose digits
-- Library: `Source::day_first_columns`, `schema::coerce_row_with`, `SchemaFile::validate_and_transform_row_with`, and the `detect` module
+- Passwords in connection strings are shown as `***` in logs and in the summary
+- Logs are colored only when written to a terminal
+- A JSON key that first appears after the records sampled for the columns is reported with a warning (it isn't loaded); before, it was dropped silently
+- Endpoint options are checked per role: `infer_types` (CSV) and `mode` (JSON) are refused on targets, where they did nothing
+- YAML `infer_schema: false` now means `all_text: true`; it used to be accepted and ignored. The `--infer-schema` flag (which couldn't be turned off) is hidden and has no effect. Library: `Config::infer_schema` is now `Config::all_text`
+- Library: `TransferEngine::execute` returns `Result<TransferStats, TransferFailure>` (the error plus the `Stage` it happened in; `TinyEtlError: From<TransferFailure>`, so `?` still works). `TransferStats` has `rows_read`, `rows_filtered`, `nulled_values`, `table`, `columns`, `dry_run` and `estimated_rows`. `Target::abort` undoes a failed load (default: nothing). `Source::day_first_columns`, `schema::coerce_row_with`, `SchemaFile::validate_and_transform_row_with`, and the `detect` module are new
 
 ### Fixed
+- **Appending to a DuckDB table wrote columns by position**: a file with the table's columns in another order had its values swapped between columns of the same type (`first,last` loaded as `last,first`), and failed on others. Rows are now written by column name; a table column the file lacks is NULL, and a file column the table lacks is an error naming it (or added with `--union-by-name`). A value that doesn't fit an existing column's type fails with the column's name instead of `Append error`
+- **A failed load into a new table left an empty table behind**: the rows were rolled back, but the `CREATE TABLE` ran before the transaction began. It now runs inside the load's transaction on SQLite, DuckDB, PostgreSQL and SQL Server; on MySQL, Snowflake, CrateDB and ODBC, where creating a table commits at once, the table is dropped again
+- **A failed run into a CSV file left a partial file**, replacing any file that was there. CSV targets now write to a temporary file that replaces the target only when the run succeeds, as the other file targets already did
 - **CrateDB as a target failed since 0.11.1.** Every load stopped with `Failed to start a transaction` (CrateDB has no transactions, and since 0.12.0 first with `Subqueries with more than 1 column are not supported`). CrateDB loads now run without a transaction, and the table is refreshed at the end so its rows are visible right away. Also on CrateDB: decimals below 1 (`0.2`) failed to insert, JSON columns failed to create (`Cannot find data type: jsonb`; see CrateDB `OBJECT` and `ARRAY` under Added), and `GEO_POINT` read as bytes (it's `(longitude,latitude)` now, as is PostgreSQL's `point`).
 - **Database columns read as NULL in every row**: PostgreSQL `money`, `time`, `interval`, `uuid`, `bytea`, arrays, `inet`/`cidr`, `macaddr`, enums, `bit`/`varbit` and numerics too wide for a decimal; MySQL `time`, `blob` and `binary`; SQL Server **`date`**, `datetimeoffset`, `time`, `uniqueidentifier`, `varbinary` and `xml`. Every column is now read by its declared type, and the source schema comes from the declared types, so an empty table or a column of NULLs gets its real type
 - **Wrong numbers**: MySQL `bigint unsigned` above the signed range read as negative (18446744073709551615 as -1); SQL Server `money` lost digits through a float; JSON integers past 64 bits and CSV decimals past 28 digits were rounded; Parquet `uint64`, DuckDB `HUGEINT`/`UBIGINT` were typed as integers and came out as text. Large values are exact decimals now, and a value too wide for one is kept as text
@@ -395,7 +385,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Environment variable support for secrets
 - Data transformation capabilities
 
-[Unreleased]: https://github.com/alrpal/TinyETL/compare/v0.13.0...HEAD
 [0.13.0]: https://github.com/alrpal/TinyETL/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/alrpal/TinyETL/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/alrpal/TinyETL/compare/v0.11.1...v0.12.0
