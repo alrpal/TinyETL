@@ -120,6 +120,10 @@ pub struct Cli {
     /// Fail unless the source has exactly N rows (nothing is loaded)
     #[arg(long, value_name = "N")]
     pub expect_rows: Option<usize>,
+
+    /// Appending to a DuckDB table: add the source's columns the table lacks
+    #[arg(long)]
+    pub union_by_name: bool,
 }
 
 #[derive(Subcommand)]
@@ -244,6 +248,10 @@ pub enum Commands {
         /// Fail unless the source has exactly N rows (nothing is loaded)
         #[arg(long, value_name = "N")]
         expect_rows: Option<usize>,
+
+        /// Appending to a DuckDB table: add the source's columns the table lacks
+        #[arg(long)]
+        union_by_name: bool,
     },
 }
 
@@ -332,6 +340,7 @@ impl From<Cli> for Config {
             require_columns: cli.require_columns,
             min_rows: cli.min_rows,
             expect_rows: cli.expect_rows,
+            union_by_name: cli.union_by_name,
         }
     }
 }

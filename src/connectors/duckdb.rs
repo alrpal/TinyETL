@@ -32,6 +32,28 @@ fn insert_with_appender(
 
         for col in &schema.columns {
             let value = row.get(&col.name).unwrap_or(&Value::Null);
+            // The table's own column types: a value is converted when it can be (a number into
+            // a text column, text holding a number into a numeric one) and refused otherwise
+            let converted;
+            let value = if value.fits(&col.data_type) {
+                value
+            } else {
+                converted = value
+                    .clone()
+                    .coerce_to_ordered(&col.data_type, crate::date_parser::DateOrder::MonthFirst);
+                if !converted.fits(&col.data_type) {
+                    let text = value.to_string_for_arrow().unwrap_or_default();
+                    let text: String = text.chars().take(60).collect();
+                    return Err(TinyEtlError::DataValidation(format!(
+                        "Column '{}' of table '{}' is {}; the value '{}' doesn't fit",
+                        col.name,
+                        table_name,
+                        format!("{:?}", col.data_type).to_lowercase(),
+                        text
+                    )));
+                }
+                &converted
+            };
 
             let duckdb_value = match value {
                 Value::String(s) => duckdb::types::Value::Text(s.clone()),
@@ -523,6 +545,8 @@ pub struct DuckdbTarget {
     in_transaction: bool,
     /// truncate() was called: empty the table inside the load's transaction
     truncate_table: Option<String>,
+    /// --union-by-name: add the source's columns that an existing table lacks
+    union_by_name: bool,
 }
 
 impl DuckdbTarget {
@@ -591,6 +615,7 @@ impl DuckdbTarget {
             schema: None,
             in_transaction: false,
             truncate_table: None,
+            union_by_name: false,
         })
     }
 
@@ -680,6 +705,78 @@ impl Target for DuckdbTarget {
         conn.execute(&create_sql, [])
             .map_err(|e| TinyEtlError::DataTransfer(format!("Failed to create table: {}", e)))?;
 
+        // Rows are written by column name, in the table's order: an existing table may have
+        // its columns in another order, lack some of the source's, or have more
+        let table_columns = |conn: &Connection| -> Result<Vec<(String, String)>> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT column_name, data_type FROM information_schema.columns \
+                     WHERE table_name = ? AND table_schema = current_schema() \
+                     ORDER BY ordinal_position",
+                )
+                .map_err(|e| {
+                    TinyEtlError::DataTransfer(format!("Failed to read columns: {}", e))
+                })?;
+            let rows = stmt
+                .query_map([&actual_table_name], |row| Ok((row.get(0)?, row.get(1)?)))
+                .and_then(|rows| rows.collect::<std::result::Result<Vec<_>, _>>())
+                .map_err(|e| {
+                    TinyEtlError::DataTransfer(format!("Failed to read columns: {}", e))
+                })?;
+            Ok(rows)
+        };
+        let mut existing = table_columns(&conn)?;
+        let missing: Vec<&crate::schema::Column> = schema
+            .columns
+            .iter()
+            .filter(|c| !existing.iter().any(|(name, _)| name == &c.name))
+            .collect();
+        if !missing.is_empty() {
+            let names: Vec<&str> = missing.iter().map(|c| c.name.as_str()).collect();
+            if !self.union_by_name {
+                return Err(TinyEtlError::DataValidation(format!(
+                    "Table '{}' has no column{} {}; add --union-by-name to add {}",
+                    actual_table_name,
+                    if names.len() == 1 { "" } else { "s" },
+                    names.join(", "),
+                    if names.len() == 1 { "it" } else { "them" }
+                )));
+            }
+            for column in &missing {
+                let sql = format!(
+                    "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {}",
+                    actual_table_name,
+                    column.name,
+                    self.map_data_type_to_duckdb(&column.data_type)
+                );
+                conn.execute(&sql, []).map_err(|e| {
+                    TinyEtlError::DataTransfer(format!(
+                        "Failed to add column '{}': {}",
+                        column.name, e
+                    ))
+                })?;
+            }
+            tracing::info!(
+                "→ Added column{} {}",
+                if names.len() == 1 { "" } else { "s" },
+                names.join(", ")
+            );
+            existing = table_columns(&conn)?;
+        }
+        drop(conn);
+        self.schema = Some(Schema {
+            columns: existing
+                .into_iter()
+                .map(|(name, data_type)| crate::schema::Column {
+                    name,
+                    data_type: column_type(&data_type),
+                    nullable: true,
+                })
+                .collect(),
+            estimated_rows: None,
+            primary_key_candidate: None,
+        });
+
         Ok(())
     }
 
@@ -764,6 +861,11 @@ impl Target for DuckdbTarget {
         true
     }
 
+    fn set_union_by_name(&mut self) -> Result<()> {
+        self.union_by_name = true;
+        Ok(())
+    }
+
     async fn abort(&mut self) -> Result<()> {
         if self.in_transaction {
             self.in_transaction = false;
@@ -805,6 +907,168 @@ mod tests {
         );
         assert_eq!(interval_text(0, 0, 1_500_000), "00:00:00.001500");
         assert_eq!(interval_text(0, 0, 0), "00:00:00");
+    }
+
+    fn text_schema(names: &[&str]) -> Schema {
+        Schema {
+            columns: names
+                .iter()
+                .map(|name| crate::schema::Column {
+                    name: name.to_string(),
+                    data_type: DataType::String,
+                    nullable: true,
+                })
+                .collect(),
+            estimated_rows: None,
+            primary_key_candidate: None,
+        }
+    }
+
+    fn text_row(pairs: &[(&str, &str)]) -> Row {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+            .collect()
+    }
+
+    async fn append(url: &str, names: &[&str], row: Row, union: bool) -> Result<()> {
+        let mut target = DuckdbTarget::new(url).unwrap();
+        target.connect().await?;
+        if union {
+            target.set_union_by_name()?;
+        }
+        target.create_table("t", &text_schema(names)).await?;
+        target.write_batch(&[row]).await?;
+        target.finalize().await
+    }
+
+    async fn read_table(url: &str) -> (Vec<String>, Vec<Row>) {
+        let mut source = DuckdbSource::new(url).unwrap();
+        source.connect().await.unwrap();
+        let schema = source.infer_schema(10).await.unwrap();
+        source.reset().await.unwrap();
+        let rows = source.read_batch(100).await.unwrap();
+        (schema.columns.into_iter().map(|c| c.name).collect(), rows)
+    }
+
+    #[tokio::test]
+    async fn test_appends_match_columns_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("{}#t", dir.path().join("u.duckdb").display());
+        append(
+            &url,
+            &["first", "last"],
+            text_row(&[("first", "Ann"), ("last", "Lee")]),
+            false,
+        )
+        .await
+        .unwrap();
+        // Columns in another order, and one missing: matched by name, the gap is NULL
+        append(
+            &url,
+            &["last", "first"],
+            text_row(&[("last", "Kim"), ("first", "Bo")]),
+            false,
+        )
+        .await
+        .unwrap();
+        append(&url, &["first"], text_row(&[("first", "Sol")]), false)
+            .await
+            .unwrap();
+        let (columns, rows) = read_table(&url).await;
+        assert_eq!(columns, ["first", "last"]);
+        assert_eq!(rows[1]["first"], Value::String("Bo".to_string()));
+        assert_eq!(rows[1]["last"], Value::String("Kim".to_string()));
+        assert_eq!(rows[2]["last"], Value::Null);
+
+        // A column the table lacks: an error, unless --union-by-name
+        let err = append(
+            &url,
+            &["first", "city"],
+            text_row(&[("city", "Rome")]),
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("has no column city; add --union-by-name"),
+            "{}",
+            err
+        );
+        append(
+            &url,
+            &["first", "city"],
+            text_row(&[("first", "Al"), ("city", "Rome")]),
+            true,
+        )
+        .await
+        .unwrap();
+        let (columns, rows) = read_table(&url).await;
+        assert_eq!(columns, ["first", "last", "city"]);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["city"], Value::Null);
+        assert_eq!(rows[3]["city"], Value::String("Rome".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_a_failed_union_load_removes_the_added_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("{}#t", dir.path().join("u.duckdb").display());
+        append(&url, &["id"], text_row(&[("id", "1")]), false)
+            .await
+            .unwrap();
+        let mut target = DuckdbTarget::new(&url).unwrap();
+        target.connect().await.unwrap();
+        target.set_union_by_name().unwrap();
+        target
+            .create_table("t", &text_schema(&["id", "extra"]))
+            .await
+            .unwrap();
+        target
+            .write_batch(&[text_row(&[("id", "2"), ("extra", "x")])])
+            .await
+            .unwrap();
+        target.abort().await.unwrap();
+        drop(target);
+        let (columns, rows) = read_table(&url).await;
+        assert_eq!(columns, ["id"]);
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_a_value_that_does_not_fit_the_table_names_the_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("{}#t", dir.path().join("u.duckdb").display());
+        let mut target = DuckdbTarget::new(&url).unwrap();
+        target.connect().await.unwrap();
+        let schema = Schema {
+            columns: vec![crate::schema::Column {
+                name: "n".to_string(),
+                data_type: DataType::Integer,
+                nullable: true,
+            }],
+            estimated_rows: None,
+            primary_key_candidate: None,
+        };
+        target.create_table("t", &schema).await.unwrap();
+        target.finalize().await.unwrap();
+        drop(target);
+        // Text that holds a number fits; other text doesn't
+        append(&url, &["n"], text_row(&[("n", "42")]), false)
+            .await
+            .unwrap();
+        let err = append(&url, &["n"], text_row(&[("n", "abc")]), false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Column 'n' of table 't' is integer; the value 'abc' doesn't fit"),
+            "{}",
+            err
+        );
+        let (_, rows) = read_table(&url).await;
+        assert_eq!(rows, [Row::from([("n".to_string(), Value::Integer(42))])]);
     }
 
     #[tokio::test]

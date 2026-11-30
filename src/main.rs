@@ -235,6 +235,7 @@ fn handle_generate_config(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         require_columns,
         min_rows,
         expect_rows,
+        union_by_name,
     }) = cli.command
     {
         let transform_config = determine_transform_config(&transform_file, &transform);
@@ -269,6 +270,7 @@ fn handle_generate_config(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             require_columns,
             min_rows,
             expect_rows,
+            union_by_name,
         };
 
         let yaml_config = YamlConfig::from_config(config);

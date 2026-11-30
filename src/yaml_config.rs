@@ -39,6 +39,7 @@ target: postgres://etl:${DB_PASSWORD:-etl}@localhost/hr#employees
 
 # source_query: SELECT * FROM orders WHERE paid   # a database source's query, instead of #table
 # truncate: true                       # replace the target's rows instead of appending
+# union_by_name: true                  # appending to DuckDB: add columns the table lacks
 # batch_size: 10000                    # rows per batch
 # schema_file: employees_schema.yaml   # column types and validation, instead of inference
 # source_type: csv                     # when the source has no file extension
@@ -138,6 +139,9 @@ pub struct YamlConfig {
     /// Fail unless the source has exactly this many rows
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_rows: Option<usize>,
+    /// Add the source's columns that an existing table lacks (DuckDB)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub union_by_name: Option<bool>,
     /// Accepted for older files; has no effect
     #[serde(default, skip_serializing)]
     pub skip_existing: Option<bool>,
@@ -277,6 +281,7 @@ impl YamlConfig {
             require_columns: Some(config.require_columns).filter(|c| !c.is_empty()),
             min_rows: config.min_rows,
             expect_rows: config.expect_rows,
+            union_by_name: Some(config.union_by_name).filter(|u| *u),
             skip_existing: None,
             options: None,
         }
@@ -382,6 +387,7 @@ impl YamlConfig {
             require_columns: self.require_columns.unwrap_or_default(),
             min_rows: self.min_rows,
             expect_rows: self.expect_rows,
+            union_by_name: self.union_by_name.unwrap_or(false),
         })
     }
 }

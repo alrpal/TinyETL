@@ -87,6 +87,14 @@ pub trait Target: Send + Sync {
     async fn abort(&mut self) -> Result<()> {
         Ok(())
     }
+
+    /// `--union-by-name`: when the source has columns an existing table lacks, add them to
+    /// the table instead of failing. Called before `create_table`; only some targets can.
+    fn set_union_by_name(&mut self) -> Result<()> {
+        Err(crate::TinyEtlError::Configuration(
+            "--union-by-name works with DuckDB targets only".to_string(),
+        ))
+    }
 }
 
 /// Factory function to create a source connector from a connection string

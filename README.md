@@ -169,6 +169,7 @@ Options:
       --require-columns <COLUMNS>  Fail unless the source has these columns (comma-separated or repeated)
       --min-rows <N>               Fail unless the source has at least N rows (nothing is loaded)
       --expect-rows <N>            Fail unless the source has exactly N rows (nothing is loaded)
+      --union-by-name              Appending to a DuckDB table: add the source's columns the table lacks
   -h, --help                       Print help
   -V, --version                    Print version
 ```
@@ -721,6 +722,18 @@ tinyetl incoming/orders.csv --validate-only --require-columns id,email --min-row
 
 These checks work on normal loads too. The row counts are checked after the last row and before the commit, so a load that fails them loads nothing. A failed check is stage `validate`, exit code 3. Rows count as read from the source, before a Lua filter or `--sql`.
 
+### Several Files into One Table
+
+A load into an existing table appends (or replaces the rows, with `--truncate`). Columns are matched by name, so the file's columns can come in any order, and a table column the file doesn't have gets NULL. A file column the table doesn't have is an error, unless `--union-by-name` (YAML `union_by_name: true`) adds it to the table (DuckDB targets):
+
+```bash
+for f in exports/*.csv; do
+  tinyetl "$f" "lake.duckdb#events" --all-text --union-by-name --add-column _file="$f" || exit 1
+done
+```
+
+The table's existing columns keep their types: a value is converted to the column's type when it can be (a number into a text column, `"42"` into an integer one), and a value that can't be fails the load, naming the column. With `--all-text` every column is text, so files never disagree on types. Added columns are part of the load's transaction, so a failed load doesn't add them.
+
 ### Lineage Columns
 
 To record where each row came from, add columns as the rows are loaded:
@@ -1192,6 +1205,7 @@ target: postgres://etl:${DB_PASSWORD:-etl}@localhost/hr#employees
 
 # source_query: SELECT * FROM orders WHERE paid   # a database source's query, instead of #table
 # truncate: true                       # replace the target's rows instead of appending
+# union_by_name: true                  # appending to DuckDB: add columns the table lacks
 # batch_size: 10000                    # rows per batch
 # schema_file: employees_schema.yaml   # column types and validation, instead of inference
 # source_type: csv                     # when the source has no file extension

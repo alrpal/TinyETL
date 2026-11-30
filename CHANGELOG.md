@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Lineage columns**: `--row-number NAME` adds each record's position in the source (numbered as read, so filters and SQL keep the source positions); `--add-column NAME=VALUE` (repeatable) adds a column with the same text in every row. YAML `row_number:` and `add_columns:` (README, Lineage Columns)
 - **`--validate-only`**: read and check the whole source without loading it; no target needed. With `--summary json`, the same result a load reports (README, Checking a File Before Loading)
 - **`--require-columns`**, **`--min-rows`**, **`--expect-rows`**: fail unless the source has these columns, at least N rows, or exactly N rows. Row counts are checked before the commit, so a load that fails them loads nothing
-- `examples/31_summary_json`, `examples/32_all_text`, `examples/33_lineage_columns`, `examples/34_validate_only`
+- **`--union-by-name`** (YAML `union_by_name: true`): appending to a DuckDB table, add the source's columns the table lacks (`ALTER TABLE ADD COLUMN`, inside the load's transaction) (README, Several Files into One Table)
+- `examples/31_summary_json`, `examples/32_all_text`, `examples/33_lineage_columns`, `examples/34_validate_only`, `examples/35_union_by_name`
 
 ### Changed
 - Passwords in connection strings are shown as `***` in logs and in the summary
@@ -24,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Library: `TransferEngine::execute` returns `Result<TransferStats, TransferFailure>` (the error plus the `Stage` it happened in; `TinyEtlError: From<TransferFailure>`, so `?` still works). `TransferStats` has `rows_read`, `rows_filtered`, `nulled_values`, `table`, `columns`, `dry_run` and `estimated_rows`. `Target::abort` undoes a failed load (default: nothing)
 
 ### Fixed
+- **Appending to a DuckDB table wrote columns by position**: a file with the table's columns in another order had its values swapped between columns of the same type (`first,last` loaded as `last,first`), and failed on others. Rows are now written by column name; a table column the file lacks is NULL, and a file column the table lacks is an error naming it (or added with `--union-by-name`). A value that doesn't fit an existing column's type fails with the column's name instead of `Append error`
 - **A failed load into a new table left an empty table behind**: the rows were rolled back, but the `CREATE TABLE` ran before the transaction began. It now runs inside the load's transaction on SQLite, DuckDB, PostgreSQL and SQL Server; on MySQL, Snowflake, CrateDB and ODBC, where creating a table commits at once, the table is dropped again
 - **A failed run into a CSV file left a partial file**, replacing any file that was there. CSV targets now write to a temporary file that replaces the target only when the run succeeds, as the other file targets already did
 

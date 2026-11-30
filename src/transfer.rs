@@ -338,6 +338,9 @@ impl TransferEngine {
 
         // Step 7: Handle append-first logic or truncate mode
         progress.stage = Stage::Write;
+        if config.union_by_name && !config.validate_only {
+            target.set_union_by_name()?;
+        }
         let table_exists = target.exists(&table_name).await?;
 
         if config.validate_only {

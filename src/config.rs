@@ -41,6 +41,8 @@ pub struct Config {
     pub min_rows: Option<usize>,
     /// Fail unless the source has exactly this many rows
     pub expect_rows: Option<usize>,
+    /// Add the source's columns that an existing table lacks (DuckDB)
+    pub union_by_name: bool,
 }
 
 impl Default for Config {
@@ -72,6 +74,7 @@ impl Default for Config {
             require_columns: Vec::new(),
             min_rows: None,
             expect_rows: None,
+            union_by_name: false,
         }
     }
 }
