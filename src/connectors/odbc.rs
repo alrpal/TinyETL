@@ -959,6 +959,9 @@ pub struct OdbcTarget {
     dialect: Option<Dialect>,
     schema: Option<Schema>,
     in_transaction: bool,
+    /// This run created the table: CREATE TABLE runs before the transaction (it commits at
+    /// once on some databases), so a failed load drops it again in abort()
+    created_table: Option<String>,
 }
 
 impl OdbcTarget {
@@ -971,6 +974,7 @@ impl OdbcTarget {
             dialect: None,
             schema: None,
             in_transaction: false,
+            created_table: None,
         })
     }
 
@@ -1051,6 +1055,8 @@ impl Target for OdbcTarget {
             conn.execute(&create_sql, (), None).map_err(|e| {
                 TinyEtlError::DataTransfer(format!("Failed to create table: {}", e))
             })?;
+            drop(conn);
+            self.created_table = Some(table_name.to_string());
         }
 
         // Always set the schema, whether or not the table was created
@@ -1170,6 +1176,27 @@ impl Target for OdbcTarget {
 
     fn supports_append(&self) -> bool {
         true
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        let Some(conn) = &self.conn else {
+            return Ok(());
+        };
+        let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+        if self.in_transaction {
+            self.in_transaction = false;
+            conn.rollback().map_err(|e| {
+                TinyEtlError::DataTransfer(format!("Failed to roll back the load: {}", e))
+            })?;
+            let _ = conn.set_autocommit(true);
+        }
+        if let Some(table) = self.created_table.take() {
+            let sql = format!("DROP TABLE {}", self.dialect().qualified(&table));
+            conn.execute(&sql, (), None).map_err(|e| {
+                TinyEtlError::DataTransfer(format!("Failed to drop the new table: {}", e))
+            })?;
+        }
+        Ok(())
     }
 }
 

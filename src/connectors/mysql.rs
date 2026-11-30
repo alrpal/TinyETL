@@ -385,6 +385,9 @@ pub struct MysqlTarget {
     columns: Vec<String>,
     /// Their types, so a Date column gets dates (empty when create_table wasn't called)
     types: Vec<DataType>,
+    /// This run created the table. CREATE TABLE commits implicitly in MySQL, so a failed
+    /// load drops it again in abort().
+    created_table: bool,
 }
 
 impl MysqlTarget {
@@ -398,6 +401,7 @@ impl MysqlTarget {
             max_batch_size: 1000, // Default to 1000 rows per batch
             tx: None,
             truncate_table: None,
+            created_table: false,
             columns: Vec::new(),
             types: Vec::new(),
         })
@@ -612,10 +616,8 @@ impl Target for MysqlTarget {
         // Update internal table name
         self.table_name = actual_table_name.clone();
 
-        // Get pool after updating table name to avoid borrowing conflicts
         self.columns = schema.columns.iter().map(|c| c.name.clone()).collect();
         self.types = schema.columns.iter().map(|c| c.data_type.clone()).collect();
-        let pool = self.get_pool().await?;
 
         let mut columns = Vec::new();
         for column in &schema.columns {
@@ -630,6 +632,8 @@ impl Target for MysqlTarget {
             columns.join(", ")
         );
 
+        let existed = self.exists(&actual_table_name).await?;
+        let pool = self.get_pool().await?;
         sqlx::query(sqlx::AssertSqlSafe(create_sql.as_str()))
             .execute(pool)
             .await
@@ -639,6 +643,7 @@ impl Target for MysqlTarget {
                     actual_table_name, e
                 ))
             })?;
+        self.created_table |= !existed;
 
         Ok(())
     }
@@ -729,6 +734,29 @@ impl Target for MysqlTarget {
     fn supports_append(&self) -> bool {
         // MySQL databases support appending new rows
         true
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        if let Some(tx) = self.tx.take() {
+            let tx = tx.into_inner().unwrap_or_else(|e| e.into_inner());
+            tx.rollback().await.map_err(|e| {
+                TinyEtlError::DataTransfer(format!("Failed to roll back the load: {}", e))
+            })?;
+        }
+        if self.created_table {
+            self.created_table = false;
+            let pool = self.get_pool().await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP TABLE IF EXISTS `{}`",
+                self.table_name
+            )))
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                TinyEtlError::DataTransfer(format!("Failed to drop the new table: {}", e))
+            })?;
+        }
+        Ok(())
     }
 }
 

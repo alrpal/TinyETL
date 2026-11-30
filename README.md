@@ -161,6 +161,8 @@ Options:
       --dest-secret-id <ID>        Secret ID for destination password (resolves to TINYETL_SECRET_{id})
       --source-option <KEY=VALUE>  Source option, repeatable (e.g. delimiter=tab); the same keys as `options:` in YAML
       --target-option <KEY=VALUE>  Target option, repeatable (e.g. delimiter=|); the same keys as `options:` in YAML
+      --summary <FORMAT>           Print the result (or the error) as one JSON object on stdout; logs go to stderr
+  -q, --quiet                      Show only warnings and errors: no progress logs or progress bar
   -h, --help                       Print help
   -V, --version                    Print version
 ```
@@ -653,6 +655,46 @@ WARN Warning: Using passwords in CLI parameters for target is insecure. Consider
 - ❌ Avoid putting passwords directly in connection strings
 - ❌ Avoid storing passwords in shell scripts or command history
 
+### Scripting: Summary and Exit Codes
+
+For a script or a pipeline step that runs TinyETL, `--summary json` (YAML `summary: json`) prints one line of JSON on stdout when the run ends, and the logs go to stderr instead, so stdout holds only the result:
+
+```bash
+tinyetl orders.csv "warehouse.duckdb#orders" --summary json
+```
+
+```json
+{"status":"ok","version":"0.14.0","source":"orders.csv","target":"warehouse.duckdb#orders","table":"orders","rows_read":1200,"rows_written":1200,"rows_filtered":0,"nulled_values":0,"columns":[{"name":"id","type":"integer","nullable":true},{"name":"code","type":"string","nullable":true}],"duration_ms":84}
+```
+
+- `rows_read`: rows read from the source (with `--sql`, the query's result rows)
+- `rows_filtered`: rows a Lua transform file dropped by returning `nil`
+- `nulled_values`: values a schema file's `on_mismatch: null` turned into NULL
+- `columns`: the columns written, with their types (`string`, `integer`, `decimal`, `boolean`, `date`, `datetime`, `json`)
+- With `--dry-run`, the result also has `"dry_run": true` and `estimated_rows`. `--summary` can't be combined with `--preview`, which prints its table on stdout.
+
+A failed run prints the same kind of object, with the stage that failed:
+
+```json
+{"status":"error","version":"0.14.0","source":"orders.csv","target":"warehouse.duckdb#orders","stage":"validate","error":"Data validation error: Column 'code' value 'BAD' does not match pattern '^C[0-9]{4}$'","exit_code":3,"rows_written":400,"duration_ms":15}
+```
+
+`rows_written` there counts rows written before the failure, which were then rolled back. The error also goes to stderr as `Error: ...`, as without `--summary`.
+
+| Exit code | Meaning | Stages |
+|-----------|---------|--------|
+| 0 | Success | |
+| 1 | Another error | |
+| 2 | Settings: flags, the job file, an unknown option, a missing secret | `config` |
+| 3 | The source: opening or reading it, schema inference, schema file checks, a transform | `source_connect`, `schema`, `read`, `validate`, `transform` |
+| 4 | The target: opening it, creating or writing the table, committing | `target_connect`, `write`, `commit` |
+
+Command-line usage errors from the argument parser (an unknown flag) also exit with 2, with clap's message on stderr.
+
+**A failed load changes nothing.** Each run loads in one transaction: if it fails, the rows it wrote are rolled back, a table it created is removed, and with `--truncate` the old rows stay. On SQLite, DuckDB, PostgreSQL and SQL Server the `CREATE TABLE` is part of the transaction; on MySQL, Snowflake and ODBC, where creating a table commits at once, TinyETL drops the table it created. CrateDB has no transactions: a table the run created is dropped, but rows written into an existing table before the failure stay. File targets (CSV, JSON, Parquet, Avro, Excel) write to a temporary file that replaces the target only when the run succeeds.
+
+`--quiet` (`-q`) hides the progress logs and the progress bar, with or without `--summary`; warnings and errors still show on stderr. Connection strings in logs and in the summary have their passwords replaced by `***`.
+
 ## Data Transformations
 
 Reshape data on the way from source to target, with SQL or Lua:
@@ -1107,6 +1149,8 @@ target: postgres://etl:${DB_PASSWORD:-etl}@localhost/hr#employees
 # preview: 10                          # show 10 rows and stop
 # dry_run: true                        # check the source and schema, write nothing
 # log_level: warn                      # info, warn or error
+# summary: json                        # print the result or error as JSON on stdout
+# quiet: true                          # no progress output, only warnings and errors
 
 # Lua transform: one assignment per line (or separated by ";"). Every column
 # is kept; each line adds or replaces one, and can use the ones before it.

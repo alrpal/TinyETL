@@ -75,6 +75,15 @@ pub trait Target: Send + Sync {
     /// Check if the target supports appending data
     /// Returns true if data can be appended to existing target, false if it requires truncation
     fn supports_append(&self) -> bool;
+
+    /// The transfer failed: undo the load, leaving the target as it was before the run. The
+    /// engine calls this instead of `finalize`. Targets whose load is one transaction that
+    /// also holds the `CREATE TABLE` (and file targets, which only appear in `finalize`) roll
+    /// back when dropped and need nothing here; targets on databases where DDL commits at once
+    /// drop the table they created.
+    async fn abort(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Factory function to create a source connector from a connection string

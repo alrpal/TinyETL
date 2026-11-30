@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    connectors::{Source, Target},
+    connectors::{output_file::OutputFile, Source, Target},
     detect::ColumnTally,
     schema::{Column, DataType, Row, Schema, Value},
     Result, TinyEtlError,
@@ -407,6 +407,9 @@ pub struct CsvTarget {
     file_path: PathBuf,
     delimiter: u8,
     writer: Option<csv::Writer<std::fs::File>>,
+    /// The temporary file the writer fills, renamed over the destination in finalize, so a
+    /// failed run leaves any existing file as it was
+    output: Option<OutputFile>,
     headers_written: bool,
     column_order: Vec<String>,
     /// Columns of type Date, written as `2024-01-15`
@@ -426,17 +429,23 @@ impl CsvTarget {
             file_path: PathBuf::from(file_path),
             delimiter,
             writer: None,
+            output: None,
             headers_written: false,
             column_order: Vec::new(),
             date_columns: Default::default(),
         })
     }
 
-    fn open_writer(&self) -> Result<csv::Writer<std::fs::File>> {
-        let file = std::fs::File::create(&self.file_path)?;
-        Ok(WriterBuilder::new()
-            .delimiter(self.delimiter)
-            .from_writer(file))
+    /// Start a fresh output file (replacing any started before)
+    fn open_writer(&mut self) -> Result<()> {
+        let (output, file) = OutputFile::create(&self.file_path)?;
+        self.writer = Some(
+            WriterBuilder::new()
+                .delimiter(self.delimiter)
+                .from_writer(file),
+        );
+        self.output = Some(output);
+        Ok(())
     }
 
     fn value_to_string(value: &Value) -> String {
@@ -460,8 +469,7 @@ impl Target for CsvTarget {
             std::fs::create_dir_all(parent)?;
         }
 
-        self.writer = Some(self.open_writer()?);
-        Ok(())
+        self.open_writer()
     }
 
     async fn create_table(&mut self, _table_name: &str, schema: &Schema) -> Result<()> {
@@ -530,8 +538,11 @@ impl Target for CsvTarget {
     }
 
     async fn finalize(&mut self) -> Result<()> {
-        if let Some(ref mut writer) = self.writer {
+        if let Some(mut writer) = self.writer.take() {
             writer.flush()?;
+        }
+        if let Some(output) = self.output.take() {
+            output.commit()?;
         }
         Ok(())
     }
@@ -541,8 +552,8 @@ impl Target for CsvTarget {
     }
 
     async fn truncate(&mut self, _table_name: &str) -> Result<()> {
-        // For CSV files, truncation means recreating the file
-        self.writer = Some(self.open_writer()?);
+        // For CSV files, truncation means starting the file again
+        self.open_writer()?;
         self.headers_written = false;
         Ok(())
     }

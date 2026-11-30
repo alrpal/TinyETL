@@ -654,6 +654,9 @@ pub struct SnowflakeTarget {
     /// `--truncate` was requested; the DELETE runs inside the load's transaction.
     truncate_pending: bool,
     in_transaction: bool,
+    /// This run created the table. DDL commits at once in Snowflake, so a failed load drops
+    /// it again in abort().
+    created_table: bool,
     /// Stage path for this run: `tinyetl/<uuid>/`.
     run_path: String,
     chunks: Option<ChunkWriter>,
@@ -676,6 +679,7 @@ impl SnowflakeTarget {
             use_stage: true,
             schema: None,
             truncate_pending: false,
+            created_table: false,
             in_transaction: false,
             run_path: format!("tinyetl/{}/", uuid::Uuid::new_v4().simple()),
             chunks: None,
@@ -860,8 +864,10 @@ impl Target for SnowflakeTarget {
     async fn create_table(&mut self, _table_name: &str, schema: &Schema) -> Result<()> {
         let sql = create_table_sql(&self.config.table, schema);
         debug!("Snowflake: {}", sql);
+        let existed = self.exists(&self.config.table).await?;
         let client = self.client()?;
         client.execute(&sql, vec![]).await?;
+        self.created_table |= !existed;
         self.schema = Some(schema.clone());
         Ok(())
     }
@@ -948,6 +954,17 @@ impl Target for SnowflakeTarget {
 
     fn supports_append(&self) -> bool {
         true
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        self.rollback().await;
+        if self.created_table {
+            self.created_table = false;
+            let sql = format!("DROP TABLE IF EXISTS {}", qualified(&self.config.table));
+            let client = self.client()?;
+            client.execute(&sql, vec![]).await?;
+        }
+        Ok(())
     }
 }
 

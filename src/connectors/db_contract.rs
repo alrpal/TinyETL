@@ -61,6 +61,28 @@ fn rows(range: std::ops::Range<i64>) -> Vec<Row> {
     range.map(row).collect()
 }
 
+/// Whether table `t` exists, asked through a fresh target.
+async fn table_exists(make_target: &MakeTarget) -> bool {
+    let mut target = make_target();
+    target.connect().await.unwrap();
+    target.exists("t").await.unwrap()
+}
+
+/// Write `rows` the way the transfer engine does when the run fails after them: no finalize,
+/// then abort().
+async fn failed_load(make_target: &MakeTarget, rows: &[Row], truncate: bool) {
+    let mut target = make_target();
+    target.connect().await.unwrap();
+    if truncate && target.exists("t").await.unwrap() {
+        target.truncate("t").await.unwrap();
+    }
+    target.create_table("t", &schema()).await.unwrap();
+    for chunk in rows.chunks(100) {
+        target.write_batch(chunk).await.unwrap();
+    }
+    target.abort().await.unwrap();
+}
+
 /// Write `rows` the way the transfer engine does; `finalize: false` simulates a failed run.
 async fn load(make_target: &MakeTarget, rows: &[Row], truncate: bool, finalize: bool) {
     let mut target = make_target();
@@ -109,6 +131,22 @@ fn ids(rows: &[Row]) -> Vec<i64> {
 }
 
 pub(crate) async fn run_all(make_source: MakeSource, make_target: MakeTarget) {
+    // A failed load into a new table leaves no table behind, with or without rows written
+    assert!(
+        !table_exists(&make_target).await,
+        "the contract needs a new table t"
+    );
+    failed_load(&make_target, &rows(0..150), false).await;
+    assert!(
+        !table_exists(&make_target).await,
+        "failed load left table t"
+    );
+    failed_load(&make_target, &[], false).await;
+    assert!(
+        !table_exists(&make_target).await,
+        "failed empty load left table t"
+    );
+
     // Typed round trip, and a streaming read across batch boundaries
     load(&make_target, &rows(0..250), false, true).await;
     let read = read_all(&make_source, 64).await;
@@ -163,6 +201,14 @@ pub(crate) async fn run_all(make_source: MakeSource, make_target: MakeTarget) {
         read_all(&make_source, 1000).await.len(),
         250,
         "failed --truncate rolled back"
+    );
+    // The same through abort(), which must not drop a table that was there before
+    failed_load(&make_target, &rows(1000..1300), false).await;
+    failed_load(&make_target, &rows(1000..1300), true).await;
+    assert_eq!(
+        read_all(&make_source, 1000).await.len(),
+        250,
+        "abort kept the existing table and its rows"
     );
 
     // Successful append, --truncate, and --truncate with nothing to load

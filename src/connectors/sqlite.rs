@@ -388,8 +388,9 @@ pub struct SqliteTarget {
     connection_string: String,
     pool: Option<SqlitePool>,
     table_name: String,
-    /// The load's transaction, begun at the first write and committed in finalize. Dropped
-    /// without a commit (the transfer failed), it rolls back. Mutex only for Sync.
+    /// The load's transaction, begun in create_table (so a new table is part of it) and
+    /// committed in finalize. Dropped without a commit (the transfer failed), it rolls back.
+    /// Mutex only for Sync.
     tx: Option<Mutex<sqlx::Transaction<'static, sqlx::Sqlite>>>,
     /// truncate() was called: empty the table inside the load's transaction
     truncate_table: Option<String>,
@@ -518,8 +519,6 @@ impl Target for SqliteTarget {
             .map(|c| c.name.clone())
             .collect();
 
-        let pool = self.pool.as_ref().unwrap();
-
         // Determine the actual table name to use
         let actual_table_name = if table_name.is_empty() {
             self.table_name.clone()
@@ -548,8 +547,16 @@ impl Target for SqliteTarget {
             column_definitions.join(", ")
         );
 
+        // Inside the load's transaction, so a failed load leaves no table behind
+        self.begin().await?;
+        let tx = self
+            .tx
+            .as_mut()
+            .expect("begun above")
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
         sqlx::query(sqlx::AssertSqlSafe(create_sql.as_str()))
-            .execute(pool)
+            .execute(&mut **tx)
             .await?;
         Ok(())
     }

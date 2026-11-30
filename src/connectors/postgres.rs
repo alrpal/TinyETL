@@ -696,6 +696,8 @@ pub struct PostgresTarget {
     pending_create: bool,
     /// CrateDB: the table's OBJECT and ARRAY columns, which receive JSON differently
     crate_columns: HashMap<String, ColumnKind>,
+    /// CrateDB: this run created the table (dropped again if the load fails)
+    created_table: bool,
 }
 
 impl PostgresTarget {
@@ -738,10 +740,29 @@ impl PostgresTarget {
             qualified(&table),
             column_defs.join(", ")
         );
-        sqlx::query(sqlx::AssertSqlSafe(create_sql.as_str()))
-            .execute(&pool)
-            .await
-            .map_err(|e| TinyEtlError::DataTransfer(format!("Failed to create table: {}", e)))?;
+        let created = if self.cratedb {
+            // No transactions: remember a new table, so abort() can drop it
+            let existed = self.exists(&table).await?;
+            sqlx::query(sqlx::AssertSqlSafe(create_sql.as_str()))
+                .execute(&pool)
+                .await
+                .map(|_| !existed)
+        } else {
+            // Inside the load's transaction, so a failed load leaves no table behind
+            self.begin().await?;
+            let load = self
+                .tx
+                .as_mut()
+                .expect("begun above")
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner());
+            sqlx::query(sqlx::AssertSqlSafe(create_sql.as_str()))
+                .execute(load.connection())
+                .await
+                .map(|_| false)
+        }
+        .map_err(|e| TinyEtlError::DataTransfer(format!("Failed to create table: {}", e)))?;
+        self.created_table |= created;
 
         if self.cratedb {
             let (schema_name, table_name) = match table.split_once('.') {
@@ -860,6 +881,7 @@ impl PostgresTarget {
             truncate_table: None,
             pending_create: false,
             crate_columns: HashMap::new(),
+            created_table: false,
         })
     }
 }
@@ -1169,6 +1191,34 @@ impl Target for PostgresTarget {
     fn supports_append(&self) -> bool {
         // PostgreSQL databases support appending new rows
         true
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        if let Some(Load::Transaction(tx)) = self
+            .tx
+            .take()
+            .map(|tx| tx.into_inner().unwrap_or_else(|e| e.into_inner()))
+        {
+            tx.rollback().await.map_err(|e| {
+                TinyEtlError::DataTransfer(format!("Failed to roll back the load: {}", e))
+            })?;
+        }
+        // CrateDB keeps whatever ran, but a table this run created goes again
+        if self.created_table {
+            if let (Some(pool), Some(table)) = (&self.pool, &self.table_name) {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP TABLE IF EXISTS {}",
+                    qualified(table)
+                )))
+                .execute(pool)
+                .await
+                .map_err(|e| {
+                    TinyEtlError::DataTransfer(format!("Failed to drop the new table: {}", e))
+                })?;
+            }
+            self.created_table = false;
+        }
+        Ok(())
     }
 }
 

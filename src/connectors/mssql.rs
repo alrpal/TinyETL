@@ -529,9 +529,9 @@ pub struct MssqlTarget {
     client: Option<MssqlClient>,
     max_batch_size: usize,
     schema: Option<Schema>,
-    /// The load runs in one transaction, begun at the first write and committed in
-    /// finalize. If the transfer fails, the connection closes uncommitted and SQL Server
-    /// rolls the transaction back.
+    /// The load runs in one transaction, begun in create_table (so a new table is part of
+    /// it) and committed in finalize. If the transfer fails, the connection closes
+    /// uncommitted and SQL Server rolls the transaction back.
     in_transaction: bool,
     /// truncate() was called: empty the table inside the load's transaction
     truncate_table: Option<String>,
@@ -771,6 +771,8 @@ impl Target for MssqlTarget {
         if self.client.is_none() {
             self.connect().await?;
         }
+        // Inside the load's transaction, so a failed load leaves no table behind
+        self.begin().await?;
 
         let client = self.client.as_mut().unwrap();
         self.schema = Some(schema.clone());

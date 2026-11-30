@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`--summary json`** (YAML `summary: json`): one line of JSON on stdout when the run ends: status, rows read / written / filtered, the target table, its columns and types, and the duration. A failed run prints `status: "error"` with the stage that failed (`config`, `source_connect`, `read`, `validate`, `write`, ...) and the error. Logs move to stderr, so stdout holds only the result (README, Scripting: Summary and Exit Codes)
+- **Exit codes by cause**: 2 for settings (flags, the job file, unknown options), 3 for the source side (reading, schema file checks, transforms), 4 for the target side (writing, committing). Before, every failure exited with 1
+- **`--quiet` / `-q`** (YAML `quiet: true`): no progress logs or progress bar; warnings and errors still show
+- `examples/31_summary_json`
+
+### Changed
+- Passwords in connection strings are shown as `***` in logs and in the summary
+- Logs are colored only when written to a terminal
+- Library: `TransferEngine::execute` returns `Result<TransferStats, TransferFailure>` (the error plus the `Stage` it happened in; `TinyEtlError: From<TransferFailure>`, so `?` still works). `TransferStats` has `rows_read`, `rows_filtered`, `nulled_values`, `table`, `columns`, `dry_run` and `estimated_rows`. `Target::abort` undoes a failed load (default: nothing)
+
+### Fixed
+- **A failed load into a new table left an empty table behind**: the rows were rolled back, but the `CREATE TABLE` ran before the transaction began. It now runs inside the load's transaction on SQLite, DuckDB, PostgreSQL and SQL Server; on MySQL, Snowflake, CrateDB and ODBC, where creating a table commits at once, the table is dropped again
+- **A failed run into a CSV file left a partial file**, replacing any file that was there. CSV targets now write to a temporary file that replaces the target only when the run succeeds, as the other file targets already did
+
 ## [0.13.0] - 2026-11-28
 
 ### Added

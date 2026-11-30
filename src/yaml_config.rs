@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::config::{Config, LogLevel};
+use crate::config::{Config, LogLevel, SummaryFormat};
 use crate::transformer::TransformConfig;
 
 const DEFAULT_BATCH_SIZE: usize = 10_000;
@@ -45,6 +45,8 @@ target: postgres://etl:${DB_PASSWORD:-etl}@localhost/hr#employees
 # preview: 10                          # show 10 rows and stop
 # dry_run: true                        # check the source and schema, write nothing
 # log_level: warn                      # info, warn or error
+# summary: json                        # print the result or error as JSON on stdout
+# quiet: true                          # no progress output, only warnings and errors
 
 # Lua transform: one assignment per line (or separated by ";"). Every column
 # is kept; each line adds or replaces one, and can use the ones before it.
@@ -97,6 +99,12 @@ pub struct YamlConfig {
     /// SQL over all source rows, run in DuckDB (a table named `source`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql: Option<String>,
+    /// Print the result (or the error) on stdout in this format
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SummaryFormat>,
+    /// Only warnings and errors: no progress logs or progress bar
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<bool>,
     /// Accepted for older files; has no effect
     #[serde(default, skip_serializing)]
     pub skip_existing: Option<bool>,
@@ -182,6 +190,8 @@ impl YamlConfig {
             transform,
             transform_file,
             sql: config.sql,
+            summary: config.summary,
+            quiet: Some(config.quiet).filter(|q| *q),
             skip_existing: None,
             options: None,
         }
@@ -260,6 +270,8 @@ impl YamlConfig {
             dest_secret_id: None,
             source_options: substitute_env_vars_in_map(&self.source.options)?,
             target_options: substitute_env_vars_in_map(&self.target.options)?,
+            summary: self.summary,
+            quiet: self.quiet.unwrap_or(false),
         })
     }
 }

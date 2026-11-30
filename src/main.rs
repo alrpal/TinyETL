@@ -1,61 +1,201 @@
 use clap::Parser;
+use std::process::ExitCode;
+use std::time::Instant;
 use tracing::info;
 use tracing_subscriber::{fmt, EnvFilter};
 
 use tinyetl::{
     cli::Cli,
-    config::Config,
+    config::{Config, SummaryFormat},
     connectors::{
         create_query_source, create_source_from_url_with_type_and_options,
         create_target_from_url_with_options, Source, Target,
     },
-    secrets::process_connection_string,
-    transfer::TransferEngine,
+    schema::Column,
+    secrets::{process_connection_string, redact_url},
+    transfer::{Stage, TransferEngine, TransferStats},
     yaml_config::YamlConfig,
+    TinyEtlError,
 };
 
-fn main() -> std::process::ExitCode {
+fn main() -> ExitCode {
     // Adjusts the process environment, so it must run before the async runtime starts threads.
     tinyetl::connectors::odbc::configure_driver_manager();
 
-    let result = tokio::runtime::Builder::new_multi_thread()
+    let started = Instant::now();
+    let cli = Cli::parse();
+    let mut job = Job::default();
+
+    let result = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(Into::into)
-        .and_then(|runtime| runtime.block_on(run()));
+    {
+        Ok(runtime) => runtime.block_on(run(cli, &mut job)),
+        Err(e) => Err(RunError::new(Stage::Config, e)),
+    };
 
     // Print errors as plain text; returning them from main would print their Debug form
     match result {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::ExitCode::FAILURE
+        Ok(stats) => {
+            if let (Some(SummaryFormat::Json), Some(stats)) = (job.summary, stats) {
+                println!("{}", success_json(&job, &stats, started));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!("Error: {}", failure.message);
+            if job.summary == Some(SummaryFormat::Json) {
+                println!("{}", error_json(&job, &failure, started));
+            }
+            ExitCode::from(failure.stage.exit_code())
         }
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+/// What is known about the job so far, for the summary printed at the end
+#[derive(Default)]
+struct Job {
+    summary: Option<SummaryFormat>,
+    /// As configured (before secrets are filled in); redacted when printed
+    source: Option<String>,
+    target: Option<String>,
+}
 
+/// A failed run: the stage decides the exit code
+#[derive(Debug)]
+struct RunError {
+    stage: Stage,
+    message: String,
+    rows_written: usize,
+}
+
+impl RunError {
+    fn new(stage: Stage, error: impl std::fmt::Display) -> Self {
+        Self {
+            stage,
+            message: error.to_string(),
+            rows_written: 0,
+        }
+    }
+
+    /// A connector couldn't be created: a settings problem (an unknown option, a malformed
+    /// URL) or one on that side of the transfer
+    fn connector(side: Stage, error: TinyEtlError) -> Self {
+        let stage = match error {
+            TinyEtlError::Configuration(_) | TinyEtlError::Config(_) => Stage::Config,
+            _ => side,
+        };
+        Self::new(stage, error)
+    }
+}
+
+/// The JSON printed by `--summary json` for a finished run
+fn success_json(job: &Job, stats: &TransferStats, started: Instant) -> serde_json::Value {
+    let mut summary = serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "source": job.source.as_deref().map(redact_url),
+        "target": job.target.as_deref().map(redact_url),
+        "table": stats.table,
+        "rows_read": stats.rows_read,
+        "rows_written": stats.total_rows,
+        "rows_filtered": stats.rows_filtered,
+        "nulled_values": stats.nulled_values,
+        "columns": stats.columns.iter().map(column_json).collect::<Vec<_>>(),
+        "duration_ms": started.elapsed().as_millis() as u64,
+    });
+    if stats.dry_run {
+        summary["dry_run"] = true.into();
+        summary["estimated_rows"] = stats.estimated_rows.into();
+    }
+    summary
+}
+
+fn column_json(column: &Column) -> serde_json::Value {
+    serde_json::json!({
+        "name": column.name,
+        "type": format!("{:?}", column.data_type).to_lowercase(),
+        "nullable": column.nullable,
+    })
+}
+
+/// The JSON printed by `--summary json` for a failed run
+fn error_json(job: &Job, failure: &RunError, started: Instant) -> serde_json::Value {
+    serde_json::json!({
+        "status": "error",
+        "version": env!("CARGO_PKG_VERSION"),
+        "source": job.source.as_deref().map(redact_url),
+        "target": job.target.as_deref().map(redact_url),
+        "stage": failure.stage.as_str(),
+        "error": failure.message,
+        "exit_code": failure.stage.exit_code(),
+        "rows_written": failure.rows_written,
+        "duration_ms": started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Run the command line. Returns the transfer's stats, or None for the commands that only
+/// print a config file.
+async fn run(cli: Cli, job: &mut Job) -> Result<Option<TransferStats>, RunError> {
     // handle generate-default-config subcommand
     if cli.is_generate_default_config_mode() {
-        return handle_generate_default_config();
+        handle_generate_default_config();
+        return Ok(None);
     }
 
     // handle generate-config subcommand
     if cli.is_generate_config_mode() {
-        return handle_generate_config(cli);
+        handle_generate_config(cli).map_err(|e| RunError::new(Stage::Config, e))?;
+        return Ok(None);
+    }
+
+    // What the summary needs, in case the configuration fails to load
+    match cli.get_config_file() {
+        Some(path) => peek_yaml_job(path, job),
+        None => {
+            job.summary = cli.summary;
+            job.source = cli.source.clone();
+            job.target = cli.target.clone();
+        }
     }
 
     // load configuration either from YAML file or CLI arguments
-    let config = load_config(cli)?;
+    let config = load_config(cli).map_err(|e| RunError::new(Stage::Config, e))?;
+    job.summary = config.summary;
+    job.source = Some(config.source.clone());
+    job.target = Some(config.target.clone());
+    if config.summary.is_some() && config.preview.is_some() {
+        return Err(RunError::new(
+            Stage::Config,
+            "--summary can't be combined with --preview, which prints its table on stdout",
+        ));
+    }
     setup_logging(&config);
 
     // execute the transfer
     let (source, target) = create_connectors(&config).await?;
-    execute_transfer(&config, source, target).await?;
+    execute_transfer(&config, source, target).await.map(Some)
+}
 
-    Ok(())
+/// The `summary`, `source` and `target` of a job file, read on their own so a job that fails
+/// to load still reports as JSON when it asked to
+fn peek_yaml_job(path: &str, job: &mut Job) {
+    let Some(yaml) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok())
+    else {
+        return;
+    };
+    let text = |key: &str| {
+        let value = yaml.get(key)?;
+        value
+            .as_str()
+            .or_else(|| value.get("uri")?.as_str())
+            .map(str::to_string)
+    };
+    job.summary = text("summary").and_then(|s| s.parse().ok());
+    job.source = text("source");
+    job.target = text("target");
 }
 
 /// Handle the generate-config subcommand by converting CLI arguments to YAML config
@@ -80,6 +220,8 @@ fn handle_generate_config(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         dest_secret_id,
         source_options,
         target_options,
+        summary,
+        quiet,
     }) = cli.command
     {
         let transform_config = determine_transform_config(&transform_file, &transform);
@@ -103,6 +245,8 @@ fn handle_generate_config(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             dest_secret_id,
             source_options: source_options.into_iter().collect(),
             target_options: target_options.into_iter().collect(),
+            summary,
+            quiet,
         };
 
         let yaml_config = YamlConfig::from_config(config);
@@ -113,9 +257,8 @@ fn handle_generate_config(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Handle the generate-default-config subcommand by outputting the example config from README.md
-fn handle_generate_default_config() -> Result<(), Box<dyn std::error::Error>> {
+fn handle_generate_default_config() {
     print!("{}", tinyetl::yaml_config::EXAMPLE);
-    Ok(())
 }
 
 /// Determine the transformation configuration from CLI arguments
@@ -156,52 +299,66 @@ fn load_config(cli: Cli) -> Result<Config, Box<dyn std::error::Error>> {
     }
 }
 
-// Initialize logging with specific module filtering
-// Respect RUST_LOG environment variable if set, otherwise use config
-fn setup_logging(config: &Config) {
-    let env_filter = if std::env::var("RUST_LOG").is_ok() {
-        EnvFilter::from_default_env()
-    } else {
-        EnvFilter::new(format!(
-            "sqlx=warn,tinyetl={}",
-            match config.log_level {
-                tinyetl::config::LogLevel::Info => "info",
-                tinyetl::config::LogLevel::Warn => "warn",
-                tinyetl::config::LogLevel::Error => "error",
-            }
-        ))
+/// The log filter: RUST_LOG if set, otherwise the configured level (at least warn with --quiet)
+fn log_filter(config: &Config) -> EnvFilter {
+    if std::env::var("RUST_LOG").is_ok() {
+        return EnvFilter::from_default_env();
+    }
+    let level = match config.log_level {
+        _ if config.quiet && config.log_level == tinyetl::config::LogLevel::Info => "warn",
+        tinyetl::config::LogLevel::Info => "info",
+        tinyetl::config::LogLevel::Warn => "warn",
+        tinyetl::config::LogLevel::Error => "error",
     };
+    EnvFilter::new(format!("sqlx=warn,tinyetl={}", level))
+}
 
-    fmt().with_env_filter(env_filter).init();
+// Initialize logging. With --summary, stdout carries only the summary, so logs go to stderr.
+// Colors only on a terminal, so logs captured to a file stay plain text.
+fn setup_logging(config: &Config) {
+    use std::io::IsTerminal;
+    let builder = fmt().with_env_filter(log_filter(config));
+    if config.summary.is_some() {
+        builder
+            .with_ansi(std::io::stderr().is_terminal())
+            .with_writer(std::io::stderr)
+            .init();
+    } else {
+        builder.with_ansi(std::io::stdout().is_terminal()).init();
+    }
 }
 
 /// Create source and target connectors with secret processing
 async fn create_connectors(
     config: &Config,
-) -> Result<(Box<dyn Source>, Box<dyn Target>), Box<dyn std::error::Error>> {
+) -> Result<(Box<dyn Source>, Box<dyn Target>), RunError> {
     let processed_source =
-        process_connection_string(&config.source, config.source_secret_id.as_ref(), "source")?;
+        process_connection_string(&config.source, config.source_secret_id.as_ref(), "source")
+            .map_err(|e| RunError::new(Stage::Config, e))?;
 
     let processed_target = process_connection_string(
         &config.target,
         config.dest_secret_id.as_ref(),
         "destination",
-    )?;
+    )
+    .map_err(|e| RunError::new(Stage::Config, e))?;
 
     let source = match &config.source_query {
-        Some(query) => create_query_source(&processed_source, query, &config.source_options)?,
+        Some(query) => create_query_source(&processed_source, query, &config.source_options),
         None => {
             create_source_from_url_with_type_and_options(
                 &processed_source,
                 config.source_type.as_deref(),
                 &config.source_options,
             )
-            .await?
+            .await
         }
-    };
+    }
+    .map_err(|e| RunError::connector(Stage::SourceConnect, e))?;
 
-    let target =
-        create_target_from_url_with_options(&processed_target, &config.target_options).await?;
+    let target = create_target_from_url_with_options(&processed_target, &config.target_options)
+        .await
+        .map_err(|e| RunError::connector(Stage::TargetConnect, e))?;
 
     Ok((source, target))
 }
@@ -211,7 +368,7 @@ async fn execute_transfer(
     config: &Config,
     source: Box<dyn Source>,
     target: Box<dyn Target>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<TransferStats, RunError> {
     match TransferEngine::execute(config, source, target).await {
         Ok(stats) => {
             if config.preview.is_none() && !config.dry_run {
@@ -223,9 +380,13 @@ async fn execute_transfer(
                     stats.rows_per_second
                 );
             }
-            Ok(())
+            Ok(stats)
         }
-        Err(e) => Err(e.into()),
+        Err(failure) => Err(RunError {
+            stage: failure.stage,
+            message: failure.error.to_string(),
+            rows_written: failure.rows_written,
+        }),
     }
 }
 

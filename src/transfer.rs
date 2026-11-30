@@ -1,40 +1,208 @@
 use indicatif::{ProgressBar, ProgressStyle};
+use serde::Serialize;
 use std::time::Instant;
 use tracing::{info, warn};
 
 use crate::{
     config::Config,
     connectors::{Source, Target},
-    schema::{Schema, SchemaFile},
+    schema::{Column, Schema, SchemaFile},
     transformer::Transformer,
-    Result,
+    Result, TinyEtlError,
 };
 
 pub struct TransferEngine;
 
+/// What a finished run did
+#[derive(Debug, Clone)]
 pub struct TransferStats {
+    /// Rows written to the target
     pub total_rows: usize,
     pub total_time: std::time::Duration,
     pub rows_per_second: f64,
     pub batches_processed: usize,
+    /// Rows read from the source (after a SQL transform: the query's result rows)
+    pub rows_read: usize,
+    /// Rows a Lua transform dropped (returned nil for)
+    pub rows_filtered: usize,
+    /// Values set to NULL because they didn't parse as their column's type
+    /// (schema file `on_mismatch: null`)
+    pub nulled_values: usize,
+    /// The target table (for files: the file name without extension)
+    pub table: String,
+    /// The columns written, as created in the target
+    pub columns: Vec<Column>,
+    /// Set by `--dry-run`, which writes nothing
+    pub dry_run: bool,
+    /// The source's estimated row count (`--dry-run` only)
+    pub estimated_rows: Option<usize>,
+}
+
+impl TransferStats {
+    /// Stats for a run that wrote nothing (preview, dry run)
+    fn nothing_written(table: String, columns: Vec<Column>) -> Self {
+        Self {
+            total_rows: 0,
+            total_time: std::time::Duration::ZERO,
+            rows_per_second: 0.0,
+            batches_processed: 0,
+            rows_read: 0,
+            rows_filtered: 0,
+            nulled_values: 0,
+            table,
+            columns,
+            dry_run: false,
+            estimated_rows: None,
+        }
+    }
+}
+
+/// The part of a run that failed. Each stage belongs to the source side or the target side,
+/// which decides the process exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// The job's settings: flags, YAML, options, secrets
+    Config,
+    /// Opening the source
+    SourceConnect,
+    /// Opening the target
+    TargetConnect,
+    /// Inferring the source's schema or loading the schema file
+    Schema,
+    /// Reading rows
+    Read,
+    /// Checking rows against the schema file
+    Validate,
+    /// A Lua or SQL transform
+    Transform,
+    /// Creating, emptying or writing the target
+    Write,
+    /// Committing the load
+    Commit,
+}
+
+impl Stage {
+    /// The exit code for a run that failed here: 2 for settings, 3 for the source side
+    /// (including validation and transforms), 4 for the target side
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Stage::Config => 2,
+            Stage::SourceConnect
+            | Stage::Schema
+            | Stage::Read
+            | Stage::Validate
+            | Stage::Transform => 3,
+            Stage::TargetConnect | Stage::Write | Stage::Commit => 4,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::Config => "config",
+            Stage::SourceConnect => "source_connect",
+            Stage::TargetConnect => "target_connect",
+            Stage::Schema => "schema",
+            Stage::Read => "read",
+            Stage::Validate => "validate",
+            Stage::Transform => "transform",
+            Stage::Write => "write",
+            Stage::Commit => "commit",
+        }
+    }
+}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A failed run: where it failed, why, and how many rows had been written (and were then
+/// rolled back) by then. Displays as the error itself.
+#[derive(Debug)]
+pub struct TransferFailure {
+    pub stage: Stage,
+    pub error: TinyEtlError,
+    pub rows_written: usize,
+}
+
+impl std::fmt::Display for TransferFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for TransferFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<TransferFailure> for TinyEtlError {
+    fn from(failure: TransferFailure) -> Self {
+        failure.error
+    }
+}
+
+/// How far a run got: updated as it goes, read when it fails
+struct Progress {
+    stage: Stage,
+    rows_written: usize,
 }
 
 impl TransferEngine {
+    /// Run a transfer. On failure the target is aborted (see [`Target::abort`]), so a failed
+    /// load leaves it as it was, and the error says which stage failed.
     pub async fn execute(
         config: &Config,
-        mut source: Box<dyn Source>,
+        source: Box<dyn Source>,
         mut target: Box<dyn Target>,
+    ) -> std::result::Result<TransferStats, TransferFailure> {
+        let mut progress = Progress {
+            stage: Stage::SourceConnect,
+            rows_written: 0,
+        };
+        match Self::run(config, source, target.as_mut(), &mut progress).await {
+            Ok(stats) => Ok(stats),
+            Err(error) => {
+                if let Err(e) = target.abort().await {
+                    warn!("Couldn't undo the failed load: {}", e);
+                }
+                Err(TransferFailure {
+                    stage: progress.stage,
+                    error,
+                    rows_written: progress.rows_written,
+                })
+            }
+        }
+    }
+
+    async fn run(
+        config: &Config,
+        mut source: Box<dyn Source>,
+        target: &mut dyn Target,
+        progress: &mut Progress,
     ) -> Result<TransferStats> {
         let start_time = Instant::now();
 
         // Step 1: Connect to source and target
-        info!("→ Connecting to source: {}", config.source);
+        progress.stage = Stage::SourceConnect;
+        info!(
+            "→ Connecting to source: {}",
+            crate::secrets::redact_url(&config.source)
+        );
         source.connect().await?;
 
-        info!("→ Connecting to target: {}", config.target);
+        progress.stage = Stage::TargetConnect;
+        info!(
+            "→ Connecting to target: {}",
+            crate::secrets::redact_url(&config.target)
+        );
         target.connect().await?;
 
         // Step 2: Infer or load schema
+        progress.stage = Stage::Schema;
         let schema_file = match &config.schema_file {
             Some(path) => Some(SchemaFile::from_file(path)?),
             None => None,
@@ -57,10 +225,12 @@ impl TransferEngine {
         let (mut source, schema, schema_file) = match &config.sql {
             Some(sql) => {
                 if config.transform != crate::transformer::TransformConfig::None {
-                    return Err(crate::TinyEtlError::Configuration(
+                    progress.stage = Stage::Config;
+                    return Err(TinyEtlError::Configuration(
                         "Use either a SQL transform or a Lua transform, not both".to_string(),
                     ));
                 }
+                progress.stage = Stage::Transform;
                 let (staged, result_schema) = crate::sql_transform::stage(
                     source,
                     &schema,
@@ -77,6 +247,7 @@ impl TransferEngine {
 
         // Step 3: Handle preview mode
         if let Some(preview_rows) = config.preview {
+            progress.stage = Stage::Read;
             return Self::handle_preview(
                 source,
                 &schema,
@@ -89,21 +260,26 @@ impl TransferEngine {
 
         // Step 4: Handle dry run mode
         if config.dry_run {
+            progress.stage = Stage::Read;
             return Self::handle_dry_run(source, target, &schema, schema_file.as_ref(), config)
                 .await;
         }
 
         // Step 5: Initialize transformer and determine final schema
+        progress.stage = Stage::Transform;
         let day_first = source.day_first_columns();
         let mut transformer = Transformer::new(&config.transform)?;
         let final_schema = if transformer.is_enabled() {
             info!("→ Transformation enabled");
 
             // Read a small sample to infer the transformed schema
+            progress.stage = Stage::Read;
             source.reset().await?;
             let mut sample_batch = source.read_batch(1).await?;
+            progress.stage = Stage::Validate;
             Self::prepare_batch(&mut sample_batch, schema_file.as_ref(), &schema, &day_first)?;
 
+            progress.stage = Stage::Transform;
             if !sample_batch.is_empty() {
                 transformer.transform_batch(&sample_batch)?;
                 if let Some(transform_schema) = transformer.get_inferred_schema() {
@@ -126,6 +302,7 @@ impl TransferEngine {
         let table_name = Self::extract_table_name(&config.target);
 
         // Step 7: Handle append-first logic or truncate mode
+        progress.stage = Stage::Write;
         let table_exists = target.exists(&table_name).await?;
 
         if table_exists {
@@ -155,10 +332,11 @@ impl TransferEngine {
         }
 
         // Step 9: Transfer data
+        progress.stage = Stage::Read;
         let estimated_rows = source.estimated_row_count().await?.unwrap_or(0);
         info!("→ Copying {} rows", estimated_rows);
 
-        let progress_bar = if estimated_rows > 0 {
+        let progress_bar = if estimated_rows > 0 && !config.quiet {
             let pb = ProgressBar::new(estimated_rows as u64);
             let style = ProgressStyle::default_bar()
                 .template("{bar:40.cyan/blue} {percent}% ({pos}/{len}) {msg}")
@@ -171,32 +349,41 @@ impl TransferEngine {
         };
 
         let mut total_rows = 0;
+        let mut rows_read = 0;
+        let mut rows_filtered = 0;
         let mut batches_processed = 0;
         let mut nulled = 0;
 
         source.reset().await?;
 
         while source.has_more() {
+            progress.stage = Stage::Read;
             let mut batch = source.read_batch(config.batch_size).await?;
             if batch.is_empty() {
                 break;
             }
+            rows_read += batch.len();
 
+            progress.stage = Stage::Validate;
             nulled += Self::prepare_batch(&mut batch, schema_file.as_ref(), &schema, &day_first)?;
 
             // Apply transformations; their output gets the output schema's types
             let processed_batch = if transformer.is_enabled() {
+                progress.stage = Stage::Transform;
                 let mut transformed = transformer.transform_batch(&batch)?;
                 for row in &mut transformed {
                     crate::schema::coerce_row(row, &final_schema);
                 }
+                rows_filtered += batch.len().saturating_sub(transformed.len());
                 transformed
             } else {
                 batch
             };
 
+            progress.stage = Stage::Write;
             let written = target.write_batch(&processed_batch).await?;
             total_rows += written;
+            progress.rows_written = total_rows;
             batches_processed += 1;
 
             if let Some(ref pb) = progress_bar {
@@ -213,6 +400,7 @@ impl TransferEngine {
         }
 
         // Step 10: Finalize
+        progress.stage = Stage::Commit;
         target.finalize().await?;
         if nulled > 0 {
             warn!(
@@ -231,6 +419,13 @@ impl TransferEngine {
             total_time,
             rows_per_second,
             batches_processed,
+            rows_read,
+            rows_filtered,
+            nulled_values: nulled,
+            table: table_name,
+            columns: final_schema.columns,
+            dry_run: false,
+            estimated_rows: None,
         })
     }
 
@@ -292,12 +487,10 @@ impl TransferEngine {
         println!("\nData Preview ({} rows):", final_data.len());
         Self::print_data_table(final_schema, &final_data);
 
-        Ok(TransferStats {
-            total_rows: 0,
-            total_time: std::time::Duration::from_secs(0),
-            rows_per_second: 0.0,
-            batches_processed: 0,
-        })
+        Ok(TransferStats::nothing_written(
+            Self::extract_table_name(&config.target),
+            final_schema.columns.clone(),
+        ))
     }
 
     fn print_schema(schema: &Schema) {
@@ -397,7 +590,7 @@ impl TransferEngine {
 
     async fn handle_dry_run(
         mut source: Box<dyn Source>,
-        target: Box<dyn Target>,
+        target: &mut dyn Target,
         schema: &Schema,
         schema_file: Option<&SchemaFile>,
         config: &Config,
@@ -411,6 +604,7 @@ impl TransferEngine {
 
         // Test transformations if enabled
         let mut transformer = Transformer::new(&config.transform)?;
+        let mut columns = schema.columns.clone();
         if transformer.is_enabled() {
             info!("Testing transformations...");
             source.reset().await?;
@@ -425,6 +619,7 @@ impl TransferEngine {
                         "Transformation successful: {} output columns",
                         transform_schema.columns.len()
                     );
+                    columns = transform_schema.columns.clone();
                 } else {
                     info!("Transformation successful: schema unchanged");
                 }
@@ -442,12 +637,10 @@ impl TransferEngine {
 
         info!("Dry run completed successfully");
 
-        Ok(TransferStats {
-            total_rows: 0,
-            total_time: std::time::Duration::from_secs(0),
-            rows_per_second: 0.0,
-            batches_processed: 0,
-        })
+        let mut stats = TransferStats::nothing_written(table_name, columns);
+        stats.dry_run = true;
+        stats.estimated_rows = Some(estimated_rows);
+        Ok(stats)
     }
 
     fn extract_table_name(target: &str) -> String {
@@ -635,6 +828,8 @@ mod tests {
         schema: Schema,
         rows: Vec<Row>,
         position: usize,
+        /// Fail reads that start at or past this row
+        fail_from_row: Option<usize>,
     }
 
     impl FakeSource {
@@ -654,6 +849,7 @@ mod tests {
                 },
                 rows,
                 position: 0,
+                fail_from_row: None,
             }
         }
     }
@@ -667,6 +863,9 @@ mod tests {
             Ok(self.schema.clone())
         }
         async fn read_batch(&mut self, batch_size: usize) -> Result<Vec<Row>> {
+            if self.fail_from_row.is_some_and(|row| self.position >= row) {
+                return Err(TinyEtlError::DataTransfer("bad record".to_string()));
+            }
             let end = (self.position + batch_size).min(self.rows.len());
             let batch = self.rows[self.position..end].to_vec();
             self.position = end;
@@ -748,6 +947,10 @@ mod tests {
         fn supports_append(&self) -> bool {
             self.appendable
         }
+        async fn abort(&mut self) -> Result<()> {
+            self.record("abort");
+            Ok(())
+        }
     }
 
     fn id_rows(n: i64) -> Vec<Row> {
@@ -774,6 +977,7 @@ mod tests {
         TransferEngine::execute(config, Box::new(source), Box::new(target))
             .await
             .map(|stats| stats.total_rows)
+            .map_err(TinyEtlError::from)
     }
 
     fn calls(log: &Arc<Mutex<Log>>) -> Vec<String> {
@@ -887,8 +1091,89 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("disk full"));
         let calls = calls(&log);
-        assert_eq!(calls.last().unwrap(), "write_batch failed");
+        assert_eq!(calls[calls.len() - 2], "write_batch failed");
+        assert_eq!(calls.last().unwrap(), "abort");
         assert!(!calls.contains(&"finalize".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_failure_reports_stage_and_rows_written() {
+        let (mut target, log) = RecordingTarget::new(false, true);
+        target.fail_after_rows = Some(15);
+        let failure = TransferEngine::execute(
+            &config("t.db#t"),
+            Box::new(FakeSource::new(ID_NAME, id_rows(25))),
+            Box::new(target),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.stage, Stage::Write);
+        assert_eq!(failure.stage.exit_code(), 4);
+        assert_eq!(failure.rows_written, 10);
+        assert_eq!(failure.to_string(), "Data transfer error: disk full");
+        assert_eq!(calls(&log).last().unwrap(), "abort");
+
+        let (target, log) = RecordingTarget::new(false, true);
+        let mut source = FakeSource::new(ID_NAME, id_rows(25));
+        source.fail_from_row = Some(20);
+        let failure =
+            TransferEngine::execute(&config("t.db#t"), Box::new(source), Box::new(target))
+                .await
+                .unwrap_err();
+        assert_eq!(failure.stage, Stage::Read);
+        assert_eq!(failure.stage.exit_code(), 3);
+        assert_eq!(failure.rows_written, 20);
+        assert_eq!(calls(&log).last().unwrap(), "abort");
+    }
+
+    #[tokio::test]
+    async fn test_failed_validation_is_its_own_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema_path = dir.path().join("schema.yaml");
+        std::fs::write(
+            &schema_path,
+            "columns:\n  - name: name\n    type: string\n    pattern: '^n[0-4]$'\n",
+        )
+        .unwrap();
+        let (target, _log) = RecordingTarget::new(false, true);
+        let mut config = config("t.db#t");
+        config.schema_file = Some(schema_path.display().to_string());
+        let failure = TransferEngine::execute(
+            &config,
+            Box::new(FakeSource::new(ID_NAME, id_rows(25))),
+            Box::new(target),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.stage, Stage::Validate);
+        assert_eq!(failure.stage.exit_code(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_stats_count_read_written_and_filtered_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let lua = dir.path().join("even.lua");
+        std::fs::write(
+            &lua,
+            "function transform(row)\n  if row.id % 2 == 1 then return nil end\n  return row\nend\n",
+        )
+        .unwrap();
+        let (target, _log) = RecordingTarget::new(false, true);
+        let mut config = config("out.db#people");
+        config.transform = crate::transformer::TransformConfig::File(lua.display().to_string());
+        let stats = TransferEngine::execute(
+            &config,
+            Box::new(FakeSource::new(ID_NAME, id_rows(25))),
+            Box::new(target),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.rows_read, 25);
+        assert_eq!(stats.total_rows, 13);
+        assert_eq!(stats.rows_filtered, 12);
+        assert_eq!(stats.table, "people");
+        let names: Vec<&str> = stats.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["id", "name"]);
     }
 
     #[tokio::test]

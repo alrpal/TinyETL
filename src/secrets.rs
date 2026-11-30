@@ -85,9 +85,59 @@ pub fn process_connection_string(
     }
 }
 
+/// A connection string safe to print: a password in `scheme://user:password@host`, or in a
+/// `password=` / `pwd=` setting (query string or ODBC-style `;` list), becomes `***`. Plain
+/// file paths come back unchanged.
+pub fn redact_url(url: &str) -> String {
+    static PASSWORD_SETTING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)((?:^|[;?&])\s*(?:pwd|password)\s*=)[^;&]*").unwrap()
+    });
+    let mut redacted = url.to_string();
+    if let Some(scheme_end) = url.find("://") {
+        let rest = &url[scheme_end + 3..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            if let Some(colon) = authority[..at].find(':') {
+                let start = scheme_end + 3 + colon + 1;
+                let end = scheme_end + 3 + at;
+                redacted.replace_range(start..end, "***");
+            }
+        }
+    }
+    PASSWORD_SETTING
+        .replace_all(&redacted, "${1}***")
+        .into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_redact_url() {
+        assert_eq!(
+            redact_url("postgres://etl:s3cr@t@db:5432/hr#employees"),
+            "postgres://etl:***@db:5432/hr#employees"
+        );
+        assert_eq!(
+            redact_url("mysql://root@localhost/db#t"),
+            "mysql://root@localhost/db#t"
+        );
+        assert_eq!(
+            redact_url("snowflake://u@acct/db/sch?password=x&warehouse=wh#t"),
+            "snowflake://u@acct/db/sch?password=***&warehouse=wh#t"
+        );
+        assert_eq!(
+            redact_url("odbc://Driver={ODBC Driver 18};Server=h;UID=sa;PWD=Pass;#t"),
+            "odbc://Driver={ODBC Driver 18};Server=h;UID=sa;PWD=***;#t"
+        );
+        assert_eq!(redact_url("data/in:put@2.csv"), "data/in:put@2.csv");
+        assert_eq!(
+            redact_url("https://example.com/a@b:c.csv"),
+            "https://example.com/a@b:c.csv"
+        );
+    }
     use std::env;
 
     #[test]

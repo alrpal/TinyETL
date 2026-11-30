@@ -24,6 +24,10 @@ pub struct Config {
     pub dest_secret_id: Option<String>,
     pub source_options: HashMap<String, String>,
     pub target_options: HashMap<String, String>,
+    /// Print the run's result (or its error) on stdout in this format; logs go to stderr
+    pub summary: Option<SummaryFormat>,
+    /// Hide progress: info logs and the progress bar (warnings and errors still show)
+    pub quiet: bool,
 }
 
 impl Default for Config {
@@ -47,6 +51,35 @@ impl Default for Config {
             dest_secret_id: None,
             source_options: HashMap::new(),
             target_options: HashMap::new(),
+            summary: None,
+            quiet: false,
+        }
+    }
+}
+
+/// The format of `--summary`
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SummaryFormat {
+    /// One JSON object on one line
+    Json,
+}
+
+impl std::fmt::Display for SummaryFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SummaryFormat::Json => write!(f, "json"),
+        }
+    }
+}
+
+impl std::str::FromStr for SummaryFormat {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "json" => Ok(SummaryFormat::Json),
+            _ => Err("Invalid summary format. Valid values: json"),
         }
     }
 }

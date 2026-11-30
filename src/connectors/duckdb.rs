@@ -518,8 +518,8 @@ pub struct DuckdbTarget {
     connection: Option<Arc<Mutex<Connection>>>,
     table_name: String,
     schema: Option<Schema>, // Cache the schema to avoid re-inference
-    /// The load runs in one transaction, begun at the first write and committed in
-    /// finalize; dropping the target without finalize rolls it back
+    /// The load runs in one transaction, begun in create_table (so a new table is part of
+    /// it) and committed in finalize; dropping the target without finalize rolls it back
     in_transaction: bool,
     /// truncate() was called: empty the table inside the load's transaction
     truncate_table: Option<String>,
@@ -640,9 +640,6 @@ impl Target for DuckdbTarget {
             self.connect().await?;
         }
 
-        let conn = self.connection.as_ref().unwrap();
-        let conn = conn.lock().unwrap();
-
         // Determine the actual table name to use
         let actual_table_name = if table_name.is_empty() {
             self.table_name.clone()
@@ -655,6 +652,12 @@ impl Target for DuckdbTarget {
 
         // Store the schema for efficient Arrow-based writes
         self.schema = Some(schema.clone());
+
+        // The table is created inside the load's transaction, so a failed load leaves no
+        // table behind
+        self.begin()?;
+        let conn = self.connection.as_ref().unwrap();
+        let conn = conn.lock().unwrap();
 
         // Build CREATE TABLE statement with IF NOT EXISTS (append-first philosophy)
         let column_definitions: Vec<String> = schema
@@ -759,6 +762,19 @@ impl Target for DuckdbTarget {
     fn supports_append(&self) -> bool {
         // DuckDB databases support appending new rows
         true
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        if self.in_transaction {
+            self.in_transaction = false;
+            if let Some(conn) = &self.connection {
+                let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                conn.execute_batch("ROLLBACK").map_err(|e| {
+                    TinyEtlError::DataTransfer(format!("Failed to roll back the load: {}", e))
+                })?;
+            }
+        }
+        Ok(())
     }
 }
 

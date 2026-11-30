@@ -1,4 +1,4 @@
-use crate::config::{Config, LogLevel};
+use crate::config::{Config, LogLevel, SummaryFormat};
 use crate::transformer::TransformConfig;
 use clap::{Parser, Subcommand};
 
@@ -84,6 +84,14 @@ pub struct Cli {
     /// Target option, repeatable (e.g. delimiter=|); the same keys as `options:` in YAML
     #[arg(long = "target-option", value_name = "KEY=VALUE", value_parser = parse_key_value)]
     pub target_options: Vec<(String, String)>,
+
+    /// Print the result (or the error) as one JSON object on stdout; logs go to stderr
+    #[arg(long, value_name = "FORMAT")]
+    pub summary: Option<SummaryFormat>,
+
+    /// Show only warnings and errors: no progress logs or progress bar
+    #[arg(long, short = 'q')]
+    pub quiet: bool,
 }
 
 #[derive(Subcommand)]
@@ -172,6 +180,14 @@ pub enum Commands {
         /// Target option, repeatable (e.g. delimiter=|)
         #[arg(long = "target-option", value_name = "KEY=VALUE", value_parser = parse_key_value)]
         target_options: Vec<(String, String)>,
+
+        /// Print the result (or the error) as one JSON object on stdout; logs go to stderr
+        #[arg(long, value_name = "FORMAT")]
+        summary: Option<SummaryFormat>,
+
+        /// Show only warnings and errors: no progress logs or progress bar
+        #[arg(long, short = 'q')]
+        quiet: bool,
     },
 }
 
@@ -251,6 +267,8 @@ impl From<Cli> for Config {
             dest_secret_id: cli.dest_secret_id,
             source_options: cli.source_options.into_iter().collect(),
             target_options: cli.target_options.into_iter().collect(),
+            summary: cli.summary,
+            quiet: cli.quiet,
         }
     }
 }

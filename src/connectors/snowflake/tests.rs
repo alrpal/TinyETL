@@ -281,6 +281,7 @@ async fn test_stage_load_with_truncate() {
     assert_eq!(
         log(&recorded),
         vec![
+            "EXEC SELECT 1 FROM orders LIMIT 0".to_string(),
             "EXEC CREATE TABLE IF NOT EXISTS orders".to_string(),
             format!("PUT {}", stage),
             format!("PUT {}", stage),
@@ -357,12 +358,12 @@ async fn test_insert_load() {
 
     let recorded = recorded.lock().unwrap();
     let statements: Vec<&str> = recorded.log.iter().map(String::as_str).collect();
-    assert_eq!(statements[1], "EXEC BEGIN");
-    assert!(statements[2].starts_with(
+    assert_eq!(statements[2], "EXEC BEGIN");
+    assert!(statements[3].starts_with(
         "EXEC INSERT INTO orders (id, name, tags) SELECT column1, column2, PARSE_JSON(column3) \
          FROM VALUES (?, ?, ?), (?, ?, ?)"
     ));
-    assert_eq!(statements[3], "EXEC COMMIT");
+    assert_eq!(statements[4], "EXEC COMMIT");
     assert_eq!(
         recorded.binds[0],
         vec![
@@ -386,9 +387,42 @@ async fn test_truncate_without_rows() {
         .unwrap();
     target.finalize().await.unwrap();
     assert_eq!(
-        log(&recorded)[1..],
+        log(&recorded)[2..],
         ["EXEC BEGIN", "EXEC DELETE FROM orders", "EXEC COMMIT"]
     );
+}
+
+#[tokio::test]
+async fn test_abort_drops_a_new_table() {
+    // The existence check fails: the table is new
+    let client = FakeClient::new().failing_on("SELECT 1 FROM");
+    let (mut target, recorded) = target(client, "snowflake://u@a/db/sch#orders");
+    target.use_stage = false;
+    target
+        .create_table("orders", &schema(&[("id", DataType::Integer)]))
+        .await
+        .unwrap();
+    target
+        .write_batch(&[Row::from([("id".to_string(), Value::Integer(1))])])
+        .await
+        .unwrap();
+    target.abort().await.unwrap();
+    let log = log(&recorded);
+    assert!(log.contains(&"EXEC ROLLBACK".to_string()), "{:?}", log);
+    assert_eq!(log.last().unwrap(), "EXEC DROP TABLE IF EXISTS orders");
+    assert!(!log.contains(&"EXEC COMMIT".to_string()));
+}
+
+#[tokio::test]
+async fn test_abort_keeps_an_existing_table() {
+    let (mut target, recorded) = target(FakeClient::new(), "snowflake://u@a/db/sch#orders");
+    target.use_stage = false;
+    target
+        .create_table("orders", &schema(&[("id", DataType::Integer)]))
+        .await
+        .unwrap();
+    target.abort().await.unwrap();
+    assert!(!log(&recorded).iter().any(|l| l.contains("DROP TABLE")));
 }
 
 #[tokio::test]
