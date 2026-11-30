@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`--quiet` / `-q`** (YAML `quiet: true`): no progress logs or progress bar; warnings and errors still show
 - **`--all-text`** (YAML `all_text: true`): every column as text, with no type detection, for any source. CSV text is kept exactly as written (leading zeros, `+` signs, separators, date layouts, surrounding spaces) and empty fields are NULL; typed values (JSON numbers, Excel cells, database columns) become their text, dates as `2024-01-15`. A schema file still types the columns it lists (README, All-Text Mode)
 - **Lineage columns**: `--row-number NAME` adds each record's position in the source (numbered as read, so filters and SQL keep the source positions); `--add-column NAME=VALUE` (repeatable) adds a column with the same text in every row. YAML `row_number:` and `add_columns:` (README, Lineage Columns)
-- `examples/31_summary_json`, `examples/32_all_text`, `examples/33_lineage_columns`
+- **`--validate-only`**: read and check the whole source without loading it; no target needed. With `--summary json`, the same result a load reports (README, Checking a File Before Loading)
+- **`--require-columns`**, **`--min-rows`**, **`--expect-rows`**: fail unless the source has these columns, at least N rows, or exactly N rows. Row counts are checked before the commit, so a load that fails them loads nothing
+- `examples/31_summary_json`, `examples/32_all_text`, `examples/33_lineage_columns`, `examples/34_validate_only`
 
 ### Changed
 - Passwords in connection strings are shown as `***` in logs and in the summary

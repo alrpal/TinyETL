@@ -52,6 +52,10 @@ target: postgres://etl:${DB_PASSWORD:-etl}@localhost/hr#employees
 # add_columns:                         # add columns with the same text in every row
 #   _file_id: ${FILE_ID}
 #   _loaded_at: ${LOADED_AT}
+# require_columns: [id, email]         # fail unless the source has these columns
+# min_rows: 1                          # fail on an empty source (nothing is loaded)
+# expect_rows: 1200                    # fail unless the source has exactly 1200 rows
+# validate_only: true                  # read and check the source, load nothing (no target)
 
 # Lua transform: one assignment per line (or separated by ";"). Every column
 # is kept; each line adds or replaces one, and can use the ones before it.
@@ -75,6 +79,8 @@ pub struct YamlConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
     pub source: SourceOrTargetConfig,
+    /// Required, except with `validate_only`
+    #[serde(default, skip_serializing_if = "SourceOrTargetConfig::is_empty")]
     pub target: SourceOrTargetConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_size: Option<usize>,
@@ -120,6 +126,18 @@ pub struct YamlConfig {
     /// Add columns with the same text in every row, in the order given
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub add_columns: Option<AddColumns>,
+    /// Read and check the whole source, write nothing
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate_only: Option<bool>,
+    /// Columns the source must have
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_columns: Option<Vec<String>>,
+    /// Fail unless the source has at least this many rows
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rows: Option<usize>,
+    /// Fail unless the source has exactly this many rows
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_rows: Option<usize>,
     /// Accepted for older files; has no effect
     #[serde(default, skip_serializing)]
     pub skip_existing: Option<bool>,
@@ -133,6 +151,13 @@ pub struct YamlConfig {
 pub struct SourceOrTargetConfig {
     pub uri: String,
     pub options: HashMap<String, String>,
+}
+
+impl SourceOrTargetConfig {
+    /// No target given (a `validate_only` job)
+    pub fn is_empty(&self) -> bool {
+        self.uri.is_empty() && self.options.is_empty()
+    }
 }
 
 /// The `options:` block of older job files
@@ -248,6 +273,10 @@ impl YamlConfig {
             quiet: Some(config.quiet).filter(|q| *q),
             row_number: config.row_number,
             add_columns: Some(AddColumns(config.add_columns)).filter(|a| !a.0.is_empty()),
+            validate_only: Some(config.validate_only).filter(|v| *v),
+            require_columns: Some(config.require_columns).filter(|c| !c.is_empty()),
+            min_rows: config.min_rows,
+            expect_rows: config.expect_rows,
             skip_existing: None,
             options: None,
         }
@@ -312,6 +341,11 @@ impl YamlConfig {
             TransformConfig::None => TransformConfig::None,
         };
 
+        let validate_only = self.validate_only.unwrap_or(false);
+        if self.target.is_empty() && !validate_only {
+            return Err("'target' is required (unless validate_only: true)".into());
+        }
+
         Ok(Config {
             source: substitute_env_vars(&self.source.uri)?,
             target: substitute_env_vars(&self.target.uri)?,
@@ -344,6 +378,10 @@ impl YamlConfig {
                 .into_iter()
                 .map(|(name, value)| Ok((name, substitute_env_vars(&value)?)))
                 .collect::<Result<_, Box<dyn std::error::Error>>>()?,
+            validate_only,
+            require_columns: self.require_columns.unwrap_or_default(),
+            min_rows: self.min_rows,
+            expect_rows: self.expect_rows,
         })
     }
 }
@@ -554,6 +592,24 @@ mod tests {
             yaml
         );
         assert!(load("source: a\ntarget: b\nadd_columns:\n  x: [1]\n").is_err());
+    }
+
+    #[test]
+    fn test_validate_only_job_needs_no_target() {
+        let config = load(
+            "source: a.csv\nvalidate_only: true\nrequire_columns: [id, email]\nmin_rows: 1\nexpect_rows: 9\n",
+        )
+        .unwrap();
+        assert!(config.validate_only);
+        assert_eq!(config.target, "");
+        assert_eq!(config.require_columns, ["id", "email"]);
+        assert_eq!((config.min_rows, config.expect_rows), (Some(1), Some(9)));
+        let yaml = YamlConfig::from_config(config).to_yaml_string().unwrap();
+        assert!(!yaml.contains("target"), "{}", yaml);
+        assert!(load(&yaml).unwrap().validate_only);
+
+        let err = load("source: a.csv\n").unwrap_err();
+        assert!(err.contains("'target' is required"), "{}", err);
     }
 
     #[test]

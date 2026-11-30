@@ -33,6 +33,14 @@ pub struct Config {
     pub row_number: Option<String>,
     /// Add these columns, in order, with the same text in every row
     pub add_columns: Vec<(String, String)>,
+    /// Read and check the whole source, write nothing (the target isn't opened)
+    pub validate_only: bool,
+    /// Columns the source must have
+    pub require_columns: Vec<String>,
+    /// Fail unless the source has at least this many rows
+    pub min_rows: Option<usize>,
+    /// Fail unless the source has exactly this many rows
+    pub expect_rows: Option<usize>,
 }
 
 impl Default for Config {
@@ -60,6 +68,10 @@ impl Default for Config {
             quiet: false,
             row_number: None,
             add_columns: Vec::new(),
+            validate_only: false,
+            require_columns: Vec::new(),
+            min_rows: None,
+            expect_rows: None,
         }
     }
 }

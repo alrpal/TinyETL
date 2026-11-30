@@ -104,6 +104,22 @@ pub struct Cli {
     /// Add a column with the same text in every row, repeatable (e.g. _file_id=42)
     #[arg(long = "add-column", value_name = "NAME=VALUE", value_parser = parse_key_value)]
     pub add_columns: Vec<(String, String)>,
+
+    /// Read and check the whole source without loading it (no TARGET needed)
+    #[arg(long)]
+    pub validate_only: bool,
+
+    /// Fail unless the source has these columns (comma-separated or repeated)
+    #[arg(long, value_name = "COLUMNS", value_delimiter = ',')]
+    pub require_columns: Vec<String>,
+
+    /// Fail unless the source has at least N rows (nothing is loaded)
+    #[arg(long, value_name = "N")]
+    pub min_rows: Option<usize>,
+
+    /// Fail unless the source has exactly N rows (nothing is loaded)
+    #[arg(long, value_name = "N")]
+    pub expect_rows: Option<usize>,
 }
 
 #[derive(Subcommand)]
@@ -122,8 +138,8 @@ pub enum Commands {
         /// Source connection string (file path or connection string)
         source: String,
 
-        /// Target connection string (file path or connection string)
-        target: String,
+        /// Target connection string (file path or connection string); none with --validate-only
+        target: Option<String>,
 
         /// Not used; type detection is on unless --all-text (hidden from --help, still accepted)
         #[arg(long, hide = true)]
@@ -212,6 +228,22 @@ pub enum Commands {
         /// Add a column with the same text in every row, repeatable (e.g. _file_id=42)
         #[arg(long = "add-column", value_name = "NAME=VALUE", value_parser = parse_key_value)]
         add_columns: Vec<(String, String)>,
+
+        /// Read and check the whole source without loading it (no TARGET needed)
+        #[arg(long)]
+        validate_only: bool,
+
+        /// Fail unless the source has these columns (comma-separated or repeated)
+        #[arg(long, value_name = "COLUMNS", value_delimiter = ',')]
+        require_columns: Vec<String>,
+
+        /// Fail unless the source has at least N rows (nothing is loaded)
+        #[arg(long, value_name = "N")]
+        min_rows: Option<usize>,
+
+        /// Fail unless the source has exactly N rows (nothing is loaded)
+        #[arg(long, value_name = "N")]
+        expect_rows: Option<usize>,
     },
 }
 
@@ -249,9 +281,9 @@ impl Cli {
         }
     }
 
-    /// Check if we have both source and target for direct mode
+    /// Check if we have both source and target for direct mode (or a source to validate)
     pub fn has_direct_params(&self) -> bool {
-        self.source.is_some() && self.target.is_some()
+        self.source.is_some() && (self.target.is_some() || self.validate_only)
     }
 }
 
@@ -259,7 +291,8 @@ impl From<Cli> for Config {
     fn from(cli: Cli) -> Self {
         // Ensure we have both source and target for direct CLI usage
         let source = cli.source.expect("Source is required for direct CLI usage");
-        let target = cli.target.expect("Target is required for direct CLI usage");
+        // --validate-only needs no target
+        let target = cli.target.unwrap_or_default();
 
         // Determine transformation config
         let transform_config = match (&cli.transform_file, &cli.transform) {
@@ -295,6 +328,10 @@ impl From<Cli> for Config {
             quiet: cli.quiet,
             row_number: cli.row_number,
             add_columns: cli.add_columns,
+            validate_only: cli.validate_only,
+            require_columns: cli.require_columns,
+            min_rows: cli.min_rows,
+            expect_rows: cli.expect_rows,
         }
     }
 }

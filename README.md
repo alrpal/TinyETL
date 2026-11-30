@@ -165,6 +165,10 @@ Options:
   -q, --quiet                      Show only warnings and errors: no progress logs or progress bar
       --row-number <NAME>          Add a column NAME with each record's position in the source (1, 2, ...)
       --add-column <NAME=VALUE>    Add a column with the same text in every row, repeatable (e.g. _file_id=42)
+      --validate-only              Read and check the whole source without loading it (no TARGET needed)
+      --require-columns <COLUMNS>  Fail unless the source has these columns (comma-separated or repeated)
+      --min-rows <N>               Fail unless the source has at least N rows (nothing is loaded)
+      --expect-rows <N>            Fail unless the source has exactly N rows (nothing is loaded)
   -h, --help                       Print help
   -V, --version                    Print version
 ```
@@ -703,6 +707,20 @@ Command-line usage errors from the argument parser (an unknown flag) also exit w
 
 `--quiet` (`-q`) hides the progress logs and the progress bar, with or without `--summary`; warnings and errors still show on stderr. Connection strings in logs and in the summary have their passwords replaced by `***`.
 
+### Checking a File Before Loading
+
+`--validate-only` (YAML `validate_only: true`) reads the whole source and runs every check a load would (the schema file, `--sql` or a Lua transform, and the checks below) without loading anything. It needs no target; one given isn't opened. With `--summary json` it reports the same result as a load, with `"validate_only": true`, `rows_read` and the columns:
+
+```bash
+tinyetl incoming/orders.csv --validate-only --require-columns id,email --min-rows 1 --summary json
+```
+
+- `--require-columns a,b` (YAML `require_columns: [a, b]`): fail unless the source has these columns. Checked before any row is read; the error names the missing ones and suggests a column that differs only in case or spaces.
+- `--min-rows N` (YAML `min_rows: N`): fail unless the source has at least N rows. `--min-rows 1` rejects an empty file (a header alone is empty).
+- `--expect-rows N` (YAML `expect_rows: N`): fail unless the source has exactly N rows, for files that arrive with a count.
+
+These checks work on normal loads too. The row counts are checked after the last row and before the commit, so a load that fails them loads nothing. A failed check is stage `validate`, exit code 3. Rows count as read from the source, before a Lua filter or `--sql`.
+
 ### Lineage Columns
 
 To record where each row came from, add columns as the rows are loaded:
@@ -1187,6 +1205,10 @@ target: postgres://etl:${DB_PASSWORD:-etl}@localhost/hr#employees
 # add_columns:                         # add columns with the same text in every row
 #   _file_id: ${FILE_ID}
 #   _loaded_at: ${LOADED_AT}
+# require_columns: [id, email]         # fail unless the source has these columns
+# min_rows: 1                          # fail on an empty source (nothing is loaded)
+# expect_rows: 1200                    # fail unless the source has exactly 1200 rows
+# validate_only: true                  # read and check the source, load nothing (no target)
 
 # Lua transform: one assignment per line (or separated by ";"). Every column
 # is kept; each line adds or replaces one, and can use the ones before it.

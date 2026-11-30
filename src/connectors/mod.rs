@@ -12,6 +12,7 @@ pub mod json;
 pub mod lineage;
 pub mod mssql;
 pub mod mysql;
+pub mod null;
 pub mod odbc;
 mod output_file;
 pub mod parquet;

@@ -59,6 +59,8 @@ struct Job {
     /// As configured (before secrets are filled in); redacted when printed
     source: Option<String>,
     target: Option<String>,
+    /// --validate-only: there is no table
+    validate_only: bool,
 }
 
 /// A failed run: the stage decides the exit code
@@ -96,7 +98,7 @@ fn success_json(job: &Job, stats: &TransferStats, started: Instant) -> serde_jso
         "version": env!("CARGO_PKG_VERSION"),
         "source": job.source.as_deref().map(redact_url),
         "target": job.target.as_deref().map(redact_url),
-        "table": stats.table,
+        "table": (!job.validate_only).then_some(&stats.table),
         "rows_read": stats.rows_read,
         "rows_written": stats.total_rows,
         "rows_filtered": stats.rows_filtered,
@@ -104,6 +106,9 @@ fn success_json(job: &Job, stats: &TransferStats, started: Instant) -> serde_jso
         "columns": stats.columns.iter().map(column_json).collect::<Vec<_>>(),
         "duration_ms": started.elapsed().as_millis() as u64,
     });
+    if job.validate_only {
+        summary["validate_only"] = true.into();
+    }
     if stats.dry_run {
         summary["dry_run"] = true.into();
         summary["estimated_rows"] = stats.estimated_rows.into();
@@ -163,7 +168,8 @@ async fn run(cli: Cli, job: &mut Job) -> Result<Option<TransferStats>, RunError>
     let config = load_config(cli).map_err(|e| RunError::new(Stage::Config, e))?;
     job.summary = config.summary;
     job.source = Some(config.source.clone());
-    job.target = Some(config.target.clone());
+    job.target = (!config.validate_only).then(|| config.target.clone());
+    job.validate_only = config.validate_only;
     if config.summary.is_some() && config.preview.is_some() {
         return Err(RunError::new(
             Stage::Config,
@@ -225,13 +231,20 @@ fn handle_generate_config(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         quiet,
         row_number,
         add_columns,
+        validate_only,
+        require_columns,
+        min_rows,
+        expect_rows,
     }) = cli.command
     {
         let transform_config = determine_transform_config(&transform_file, &transform);
 
+        if target.is_none() && !validate_only {
+            return Err("TARGET is required (unless --validate-only)".into());
+        }
         let config = Config {
             source,
-            target,
+            target: target.unwrap_or_default(),
             all_text,
             schema_file,
             batch_size,
@@ -252,6 +265,10 @@ fn handle_generate_config(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             quiet,
             row_number,
             add_columns,
+            validate_only,
+            require_columns,
+            min_rows,
+            expect_rows,
         };
 
         let yaml_config = YamlConfig::from_config(config);
@@ -361,9 +378,14 @@ async fn create_connectors(
     }
     .map_err(|e| RunError::connector(Stage::SourceConnect, e))?;
 
-    let target = create_target_from_url_with_options(&processed_target, &config.target_options)
-        .await
-        .map_err(|e| RunError::connector(Stage::TargetConnect, e))?;
+    // --validate-only: the rows go nowhere, and a target, if given, isn't opened
+    let target: Box<dyn Target> = if config.validate_only {
+        Box::new(tinyetl::connectors::null::NullTarget)
+    } else {
+        create_target_from_url_with_options(&processed_target, &config.target_options)
+            .await
+            .map_err(|e| RunError::connector(Stage::TargetConnect, e))?
+    };
 
     Ok((source, target))
 }
@@ -376,7 +398,13 @@ async fn execute_transfer(
 ) -> Result<TransferStats, RunError> {
     match TransferEngine::execute(config, source, target).await {
         Ok(stats) => {
-            if config.preview.is_none() && !config.dry_run {
+            if config.validate_only {
+                info!(
+                    "Checked {} rows in {:.2}s; nothing was loaded",
+                    stats.rows_read,
+                    stats.total_time.as_secs_f64()
+                );
+            } else if config.preview.is_none() && !config.dry_run {
                 info!("Transfer completed successfully!");
                 info!(
                     "Processed {} rows in {:.2}s ({:.0} rows/sec)",

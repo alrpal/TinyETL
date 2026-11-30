@@ -247,6 +247,10 @@ impl TransferEngine {
         };
         info!("→ {} columns detected", schema.columns.len());
 
+        // --require-columns: before anything is read or written
+        progress.stage = Stage::Validate;
+        Self::check_required_columns(&config.require_columns, &schema)?;
+
         // Step 2b: SQL transform. The source rows (checked against the schema file) go into a
         // DuckDB table; from here on the source is the query's result.
         let (mut source, schema, schema_file) = match &config.sql {
@@ -326,13 +330,20 @@ impl TransferEngine {
         };
 
         // Step 6: Extract table name from target
-        let table_name = Self::extract_table_name(&config.target);
+        let table_name = if config.validate_only {
+            String::new()
+        } else {
+            Self::extract_table_name(&config.target)
+        };
 
         // Step 7: Handle append-first logic or truncate mode
         progress.stage = Stage::Write;
         let table_exists = target.exists(&table_name).await?;
 
-        if table_exists {
+        if config.validate_only {
+            info!("→ Checking the source only: nothing is loaded");
+            target.create_table(&table_name, &final_schema).await?;
+        } else if table_exists {
             if config.truncate {
                 info!("→ Truncating existing target: {}", table_name);
                 target.truncate(&table_name).await?;
@@ -426,6 +437,10 @@ impl TransferEngine {
             pb.finish_with_message("Complete");
         }
 
+        // --min-rows / --expect-rows: before the commit, so a wrong count loads nothing
+        progress.stage = Stage::Validate;
+        Self::check_row_count(config, rows_read)?;
+
         // Step 10: Finalize
         progress.stage = Stage::Commit;
         target.finalize().await?;
@@ -454,6 +469,57 @@ impl TransferEngine {
             dry_run: false,
             estimated_rows: None,
         })
+    }
+
+    /// `--require-columns`: every listed column must be in the source
+    fn check_required_columns(required: &[String], schema: &Schema) -> Result<()> {
+        let has = |name: &str| schema.columns.iter().any(|c| c.name == name);
+        let missing: Vec<String> = required
+            .iter()
+            .filter(|name| !has(name))
+            .map(|name| {
+                // A near miss is usually a case difference or stray spaces
+                let near = schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name.trim().eq_ignore_ascii_case(name.trim()));
+                match near {
+                    Some(c) => format!("'{}' (the source has '{}')", name, c.name),
+                    None => format!("'{}'", name),
+                }
+            })
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let columns: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+        Err(TinyEtlError::DataValidation(format!(
+            "Missing required column{} {}. The source's columns: {}",
+            if missing.len() == 1 { "" } else { "s" },
+            missing.join(", "),
+            columns.join(", ")
+        )))
+    }
+
+    /// `--min-rows` and `--expect-rows`, against the rows read from the source
+    fn check_row_count(config: &Config, rows_read: usize) -> Result<()> {
+        if let Some(expected) = config.expect_rows {
+            if rows_read != expected {
+                return Err(TinyEtlError::DataValidation(format!(
+                    "The source has {} rows; expected {} (--expect-rows)",
+                    rows_read, expected
+                )));
+            }
+        }
+        if let Some(min) = config.min_rows {
+            if rows_read < min {
+                return Err(TinyEtlError::DataValidation(format!(
+                    "The source has {} rows; expected at least {} (--min-rows)",
+                    rows_read, min
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Rows as read become rows with the schema's types: the schema file's checks and declared
@@ -1151,6 +1217,93 @@ mod tests {
         assert_eq!(failure.stage.exit_code(), 3);
         assert_eq!(failure.rows_written, 20);
         assert_eq!(calls(&log).last().unwrap(), "abort");
+    }
+
+    #[tokio::test]
+    async fn test_row_count_checks_fail_before_the_commit() {
+        for (min_rows, expect_rows, ok) in [
+            (Some(1), None, true),
+            (Some(26), None, false),
+            (None, Some(25), true),
+            (None, Some(24), false),
+        ] {
+            let (target, log) = RecordingTarget::new(false, true);
+            let mut config = config("t.db#t");
+            config.min_rows = min_rows;
+            config.expect_rows = expect_rows;
+            let result = TransferEngine::execute(
+                &config,
+                Box::new(FakeSource::new(ID_NAME, id_rows(25))),
+                Box::new(target),
+            )
+            .await;
+            let calls = calls(&log);
+            if ok {
+                assert!(result.is_ok());
+                assert_eq!(calls.last().unwrap(), "finalize");
+            } else {
+                let failure = result.unwrap_err();
+                assert_eq!(failure.stage, Stage::Validate);
+                assert!(
+                    failure.to_string().contains("rows; expected"),
+                    "{}",
+                    failure
+                );
+                assert!(!calls.contains(&"finalize".to_string()));
+                assert_eq!(calls.last().unwrap(), "abort");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_required_columns() {
+        let (target, log) = RecordingTarget::new(false, true);
+        let mut config = config("t.db#t");
+        config.require_columns = vec!["id".into(), "Name".into(), "email".into()];
+        let failure = TransferEngine::execute(
+            &config,
+            Box::new(FakeSource::new(ID_NAME, id_rows(3))),
+            Box::new(target),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.stage, Stage::Validate);
+        assert_eq!(
+            failure.error.to_string(),
+            "Data validation error: Missing required columns 'Name' (the source has 'name'), \
+             'email'. The source's columns: id, name"
+        );
+        assert!(
+            !calls(&log).iter().any(|c| c.starts_with("write_batch")),
+            "nothing written"
+        );
+
+        let (target, _log) = RecordingTarget::new(false, true);
+        config.require_columns = vec!["id".into(), "name".into()];
+        assert!(TransferEngine::execute(
+            &config,
+            Box::new(FakeSource::new(ID_NAME, id_rows(3))),
+            Box::new(target),
+        )
+        .await
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_validate_only_reads_everything_and_writes_nothing() {
+        let mut config = config("");
+        config.validate_only = true;
+        config.min_rows = Some(1);
+        let stats = TransferEngine::execute(
+            &config,
+            Box::new(FakeSource::new(ID_NAME, id_rows(25))),
+            Box::new(crate::connectors::null::NullTarget),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.rows_read, 25);
+        assert_eq!(stats.total_rows, 0);
+        assert_eq!(stats.columns.len(), 2);
     }
 
     #[tokio::test]
