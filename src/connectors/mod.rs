@@ -134,7 +134,10 @@ pub fn create_source_with_options(
     } else if connection_string.ends_with(".avro") {
         Ok(Box::new(avro::AvroSource::new(connection_string)?))
     } else if excel::is_spreadsheet(connection_string) {
-        Ok(Box::new(excel::ExcelSource::new(connection_string)?))
+        Ok(Box::new(excel::ExcelSource::with_options(
+            connection_string,
+            options,
+        )?))
     } else if (connection_string.contains(".duckdb#") || connection_string.ends_with(".duckdb"))
         || connection_string.starts_with("duckdb:")
     {

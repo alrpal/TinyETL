@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`--require-columns`**, **`--min-rows`**, **`--expect-rows`**: fail unless the source has these columns, at least N rows, or exactly N rows. Row counts are checked before the commit, so a load that fails them loads nothing
 - **`--union-by-name`** (YAML `union_by_name: true`): appending to a DuckDB table, add the source's columns the table lacks (`ALTER TABLE ADD COLUMN`, inside the load's transaction) (README, Several Files into One Table)
 - **Whole JSON records**: `--source-option mode=record` reads a JSON or JSON Lines source as one JSON column, `record`, holding each record (object, array or value), so new or occasional keys never change the table (README, File Formats)
-- `examples/31_summary_json`, `examples/32_all_text`, `examples/33_lineage_columns`, `examples/34_validate_only`, `examples/35_union_by_name`, `examples/36_json_records`
+- **Excel header row**: `--source-option header_row=N` reads the table whose column names are in sheet row N, skipping a title or notes above it (README, Excel)
+- `examples/31_summary_json`, `examples/32_all_text`, `examples/33_lineage_columns`, `examples/34_validate_only`, `examples/35_union_by_name`, `examples/36_json_records`, `examples/37_excel_report`
 
 ### Changed
 - Passwords in connection strings are shown as `***` in logs and in the summary

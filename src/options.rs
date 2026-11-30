@@ -77,6 +77,7 @@ fn format_options(format: &str, role: Role) -> &'static [&'static str] {
         ("csv" | "tsv", Role::Source) => connectors::csv::OPTIONS,
         ("csv" | "tsv", Role::Target) => connectors::csv::TARGET_OPTIONS,
         ("json" | "jsonl" | "ndjson", Role::Source) => connectors::json::OPTIONS,
+        ("xlsx" | "xlsm" | "xlsb" | "xls" | "ods", Role::Source) => connectors::excel::OPTIONS,
         _ => &[],
     }
 }
@@ -193,6 +194,11 @@ mod tests {
         assert_eq!(accepted(Role::Target, "out.csv", None), vec!["delimiter"]);
         assert!(accepted(Role::Target, "out.jsonl", None).is_empty());
         assert_eq!(accepted(Role::Source, "in.jsonl", None), vec!["mode"]);
+        assert_eq!(
+            accepted(Role::Source, "book.xlsx#Sheet 1", None),
+            vec!["header_row"]
+        );
+        assert!(accepted(Role::Target, "out.xlsx", None).is_empty());
     }
 
     #[test]

@@ -350,6 +350,7 @@ Some sources and targets take options: HTTP headers and authentication, S3 crede
 |---|---|
 | CSV / TSV files (local, HTTP, SSH, S3, compressed) | `delimiter`; sources also `infer_types` |
 | JSON / JSON Lines sources (local, HTTP, SSH, S3, compressed) | `mode` (`columns` or `record`) |
+| Excel sources (local, HTTP, SSH, S3, compressed) | `header_row` (the sheet row with the column names) |
 | HTTP / HTTPS sources | `header.<Name>`, `auth.basic.username`, `auth.basic.password`, `auth.bearer` |
 | S3 | `region`, `endpoint`, `access_key_id`, `secret_access_key`, `session_token`, `allow_http`, `path_style` |
 | Snowflake | `private_key_path`, `private_key_passphrase`, `warehouse`, `role`, `load_method`, `stage_file_rows` |
@@ -409,7 +410,11 @@ tinyetl "sales.xlsx#Q4 2024" q4.parquet      # a named sheet
 tinyetl "postgresql://user:@host/db#orders" "orders.xlsx#Orders"   # write; the sheet defaults to Sheet1
 ```
 
-- **Reading:** the first row is the header; blank header cells become `column_N` and repeated names get `_2`, `_3`, …. Rows with no values are skipped. The whole sheet is loaded into memory (the spreadsheet libraries read a sheet at once), so use CSV or Parquet for very large data.
+- **Reading:** the first row with a value is the header; blank header cells become `column_N` and repeated names get `_2`, `_3`, …. Rows with no values are skipped, including blank rows inside the table. The whole sheet is loaded into memory (the spreadsheet libraries read a sheet at once), so use CSV or Parquet for very large data.
+- **Header row:** for a sheet with a title or notes above the table, `--source-option header_row=N` names the sheet row (1-based, as Excel numbers it) that holds the column names; the rows above it are skipped. An empty row N is an error. With `--all-text`, every column is text: text cells as written (`01826`), numbers as their value (`1299.5`, not the `$1,299.50` the cell displays), dates as `2024-01-15`:
+  ```bash
+  tinyetl "report.xlsx#Q4" "warehouse.duckdb#q4_raw" --source-option header_row=3 --all-text
+  ```
 - **Types:** Excel stores every number as a double: whole numbers are read as integers, others as decimals. Date cells are read as dates, booleans as booleans, and text cells stay text (so `02134` keeps its leading zero). Error cells (`#N/A`, `#DIV/0!`) are read as NULL.
 - **Writing:** produces an `.xlsx` with a bold header row; dates get a date format, and integers beyond ±2^53, which a double can't hold exactly, are written as text. Rows are streamed to a temporary file, so memory stays low. A sheet holds at most 1,048,576 rows; larger exports fail with a message. Writing replaces an existing file (it doesn't add a sheet to it).
 - **S3 and HTTP:** `s3://bucket/report.xlsx` works as a source and a target; HTTP(S) URLs ending in a spreadsheet extension, or with `--source-type xlsx`, work as sources.

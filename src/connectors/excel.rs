@@ -6,7 +6,7 @@ use calamine::{open_workbook_auto, Data, Reader};
 use chrono::{NaiveTime, TimeZone, Utc};
 use rust_decimal::Decimal;
 use rust_xlsxwriter::{Format, Workbook};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::{
@@ -15,6 +15,10 @@ use crate::{
     schema::{Row, Schema, SchemaInferer, Value},
     Result, TinyEtlError,
 };
+
+/// Source options (`--source-option`): `header_row`, the 1-based sheet row that holds the
+/// column names (rows above it are skipped; by default the first row with a value)
+pub const OPTIONS: &[&str] = &["header_row"];
 
 /// File extensions read as spreadsheets.
 const READ_EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xlsb", "xls", "ods"];
@@ -121,6 +125,8 @@ fn cell_value(cell: &Data) -> Value {
 pub struct ExcelSource {
     file_path: PathBuf,
     sheet_name: Option<String>,
+    /// The 1-based row holding the column names, from the `header_row` option
+    header_row: Option<u32>,
     headers: Vec<String>,
     rows: Vec<Row>,
     position: usize,
@@ -128,10 +134,30 @@ pub struct ExcelSource {
 
 impl ExcelSource {
     pub fn new(connection_string: &str) -> Result<Self> {
+        Self::with_options(connection_string, &HashMap::new())
+    }
+
+    pub fn with_options(
+        connection_string: &str,
+        options: &HashMap<String, String>,
+    ) -> Result<Self> {
         let (path, sheet) = split_sheet(connection_string);
+        let header_row = match options.get("header_row") {
+            None => None,
+            Some(text) => match text.trim().parse::<u32>() {
+                Ok(n) if (1..=MAX_ROWS).contains(&n) => Some(n),
+                _ => {
+                    return Err(TinyEtlError::Configuration(format!(
+                        "Invalid header_row {:?}: use a sheet row number, 1 to {}",
+                        text, MAX_ROWS
+                    )))
+                }
+            },
+        };
         Ok(Self {
             file_path: PathBuf::from(path),
             sheet_name: sheet.map(str::to_string),
+            header_row,
             headers: Vec::new(),
             rows: Vec::new(),
             position: 0,
@@ -166,10 +192,25 @@ impl ExcelSource {
             TinyEtlError::DataTransfer(format!("Failed to read sheet '{}': {}", sheet, e))
         })?;
 
-        let mut rows = range.rows();
-        self.headers = rows.next().map(header_names).unwrap_or_default();
+        // The range starts at the sheet's first used cell, not necessarily A1
+        let first_row = range.start().map_or(0, |(row, _)| row);
+        let skip = match self.header_row {
+            Some(n) => match (n - 1).checked_sub(first_row) {
+                Some(skip) => skip as usize,
+                None => return Err(self.empty_header_row(n, &sheet)),
+            },
+            None => 0,
+        };
+        let mut rows = range.rows().skip(skip);
+        let header = rows.next();
+        if let Some(n) = self.header_row {
+            if !header.is_some_and(|cells| cells.iter().any(|cell| !is_blank(cell))) {
+                return Err(self.empty_header_row(n, &sheet));
+            }
+        }
+        self.headers = header.map(header_names).unwrap_or_default();
         self.rows = rows
-            .filter(|cells| cells.iter().any(|cell| !matches!(cell, Data::Empty)))
+            .filter(|cells| cells.iter().any(|cell| !is_blank(cell)))
             .map(|cells| {
                 self.headers
                     .iter()
@@ -180,6 +221,25 @@ impl ExcelSource {
             .collect();
         self.position = 0;
         Ok(())
+    }
+
+    fn empty_header_row(&self, n: u32, sheet: &str) -> TinyEtlError {
+        TinyEtlError::Configuration(format!(
+            "header_row is {}, but row {} of sheet '{}' in {} is empty",
+            n,
+            n,
+            sheet,
+            self.file_path.display()
+        ))
+    }
+}
+
+/// An empty cell or empty text
+fn is_blank(cell: &Data) -> bool {
+    match cell {
+        Data::Empty => true,
+        Data::String(s) => s.is_empty(),
+        _ => false,
     }
 }
 
@@ -554,5 +614,78 @@ mod tests {
         let mut missing = ExcelSource::new(&format!("{}#Nope", file.display())).unwrap();
         let err = missing.connect().await.unwrap_err().to_string();
         assert!(err.contains("Sheets: Sales"), "{}", err);
+    }
+
+    /// A sheet with a title above the table, written cell by cell
+    fn titled_sheet(path: &std::path::Path, title: bool) {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        if title {
+            sheet.write_string(0, 0, "Sales report").unwrap();
+        }
+        sheet.write_string(2, 0, "id").unwrap();
+        sheet.write_string(2, 1, "amount").unwrap();
+        sheet.write_number(3, 0, 1).unwrap();
+        sheet.write_number(3, 1, 10.5).unwrap();
+        sheet.write_number(4, 0, 2).unwrap();
+        // Row 6 is blank; the table goes on below it
+        sheet.write_number(6, 0, 3).unwrap();
+        sheet.write_number(6, 1, 7).unwrap();
+        workbook.save(path).unwrap();
+    }
+
+    async fn read_with(path: &str, header_row: &str) -> Result<(Schema, Vec<Row>)> {
+        let options = HashMap::from([("header_row".to_string(), header_row.to_string())]);
+        let mut source = ExcelSource::with_options(path, &options)?;
+        source.connect().await?;
+        let schema = source.infer_schema(1000).await?;
+        let mut rows = Vec::new();
+        while source.has_more() {
+            rows.extend(source.read_batch(2).await?);
+        }
+        Ok((schema, rows))
+    }
+
+    #[tokio::test]
+    async fn test_header_row() {
+        let dir = tempfile::tempdir().unwrap();
+        for title in [true, false] {
+            let file = dir.path().join(format!("titled_{}.xlsx", title));
+            titled_sheet(&file, title);
+            let path = file.to_str().unwrap();
+
+            let (schema, rows) = read_with(path, "3").await.unwrap();
+            let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["id", "amount"]);
+            let ids: Vec<&Value> = rows.iter().map(|r| &r["id"]).collect();
+            assert_eq!(
+                ids,
+                [&Value::Integer(1), &Value::Integer(2), &Value::Integer(3)],
+                "the blank row is skipped, not the end of the table"
+            );
+            assert_eq!(rows[1]["amount"], Value::Null);
+
+            // Row 2 is empty; row 1 is empty too when there's no title
+            let err = read_with(path, "2").await.unwrap_err().to_string();
+            assert!(err.contains("row 2 of sheet 'Sheet1'"), "{}", err);
+            let first = read_with(path, "1").await;
+            assert_eq!(first.is_ok(), title);
+        }
+
+        let file = dir.path().join("titled_true.xlsx");
+        // Without the option the first row with a value is the header
+        let (schema, _) = read(file.to_str().unwrap()).await;
+        assert_eq!(schema.columns[0].name, "Sales report");
+
+        for bad in ["0", "-1", "x", "1048577"] {
+            let err = ExcelSource::with_options(
+                "a.xlsx",
+                &HashMap::from([("header_row".to_string(), bad.to_string())]),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(err.contains("Invalid header_row"), "{}", err);
+        }
     }
 }
