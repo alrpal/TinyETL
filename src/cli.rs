@@ -18,9 +18,13 @@ pub struct Cli {
     /// Target connection string (file path or connection string)
     pub target: Option<String>,
 
-    /// Auto-detect columns and types
-    #[arg(long, default_value = "true")]
+    /// Not used; type detection is on unless --all-text (hidden from --help, still accepted)
+    #[arg(long, hide = true)]
     pub infer_schema: bool,
+
+    /// Load every column as text, as written: no type detection (empty CSV fields are NULL)
+    #[arg(long)]
+    pub all_text: bool,
 
     /// Path to schema file (YAML) to override auto-detection
     #[arg(long, value_name = "FILE")]
@@ -113,9 +117,13 @@ pub enum Commands {
         /// Target connection string (file path or connection string)
         target: String,
 
-        /// Auto-detect columns and types
-        #[arg(long, default_value = "true")]
+        /// Not used; type detection is on unless --all-text (hidden from --help, still accepted)
+        #[arg(long, hide = true)]
         infer_schema: bool,
+
+        /// Load every column as text, as written: no type detection (empty CSV fields are NULL)
+        #[arg(long)]
+        all_text: bool,
 
         /// Path to schema file (YAML) to override auto-detection
         #[arg(long, value_name = "FILE")]
@@ -251,7 +259,7 @@ impl From<Cli> for Config {
         Config {
             source,
             target,
-            infer_schema: cli.infer_schema,
+            all_text: cli.all_text,
             schema_file: cli.schema_file,
             batch_size: cli.batch_size,
             preview: cli.preview,
@@ -285,7 +293,7 @@ mod tests {
         assert_eq!(cli.source, Some("source.csv".to_string()));
         assert_eq!(cli.target, Some("target.db#table".to_string()));
         assert_eq!(cli.batch_size, 10000);
-        assert!(cli.infer_schema);
+        assert!(!cli.all_text);
         assert!(!cli.dry_run);
         assert!(!cli.skip_existing);
         assert!(cli.has_direct_params());

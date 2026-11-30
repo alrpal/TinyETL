@@ -203,7 +203,8 @@ fn handle_generate_config(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(tinyetl::cli::Commands::GenerateConfig {
         source,
         target,
-        infer_schema,
+        infer_schema: _,
+        all_text,
         schema_file,
         batch_size,
         preview,
@@ -229,7 +230,7 @@ fn handle_generate_config(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         let config = Config {
             source,
             target,
-            infer_schema,
+            all_text,
             schema_file,
             batch_size,
             preview,

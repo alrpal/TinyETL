@@ -145,7 +145,7 @@ Arguments:
   [TARGET]  Target connection string (file path or connection string)
 
 Options:
-      --infer-schema               Auto-detect columns and types
+      --all-text                   Load every column as text, as written: no type detection (empty CSV fields are NULL)
       --schema-file <FILE>         Path to schema file (YAML) to override auto-detection
       --batch-size <BATCH_SIZE>    Number of rows per batch [default: 10000]
       --preview <N>                Show first N rows and inferred schema without copying
@@ -378,11 +378,17 @@ A column of values with one type gets that type; whole and fractional numbers to
 
 Files: repeated header names get a suffix (`id`, `id_2`), an empty one becomes `column_N`; a row with fewer fields than the header gets NULLs, one with more is an error naming the line; a file that isn't UTF-8 is read as Windows-1252 (with a warning). Typed sources (Parquet, Avro, Excel, databases) keep their own types; `tests/type_detection` checks every source against a fixture of awkward values.
 
-To read every CSV column as text with no detection ("land raw, type later"), set `infer_types=false`:
+#### All-Text Mode
+
+To land every column as text with no detection ("land raw, type later"), use `--all-text` (YAML `all_text: true`):
 
 ```bash
-tinyetl export.csv raw.parquet --source-option infer_types=false
+tinyetl export.csv "staging.duckdb#raw_orders" --all-text
 ```
+
+Every column is created as text. Text from CSV and TSV files (and JSON strings) is kept exactly as written: nothing is trimmed or reformatted, so `01826`, `+44 20 7946`, `1,299.50`, `01/02/2024` and `  padded  ` arrive unchanged, and an empty field is NULL. Values that a source already types become their usual text: a JSON number `42` is `"42"` (`1.50` is `"1.5"`: JSON numbers have no trailing zeros once parsed), nested JSON is its JSON text, a database or Excel date is `2024-01-15`, a timestamp is RFC 3339 (`2024-01-15T10:30:00+00:00`), and an Excel number is its value (`1299.5`, not the cell's display format). It works with every source, `--sql` (the query sees text) and `--preview`. A [schema file](#schema-files) still types the columns it lists, and the rest are text.
+
+For CSV only, the source option `infer_types=false` does the same.
 
 To type some columns and keep others as text, list the text ones as `String` in a [schema file](#schema-files); the other columns are still detected.
 
@@ -1148,6 +1154,7 @@ target: postgres://etl:${DB_PASSWORD:-etl}@localhost/hr#employees
 # source_type: csv                     # when the source has no file extension
 # preview: 10                          # show 10 rows and stop
 # dry_run: true                        # check the source and schema, write nothing
+# all_text: true                       # every column as text, as written (no type detection)
 # log_level: warn                      # info, warn or error
 # summary: json                        # print the result or error as JSON on stdout
 # quiet: true                          # no progress output, only warnings and errors

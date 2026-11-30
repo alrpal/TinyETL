@@ -6,7 +6,8 @@ use std::collections::HashMap;
 pub struct Config {
     pub source: String,
     pub target: String,
-    pub infer_schema: bool,
+    /// Every column as text, as written: no type inference (`--all-text`)
+    pub all_text: bool,
     pub schema_file: Option<String>,
     pub batch_size: usize,
     pub preview: Option<usize>,
@@ -35,7 +36,7 @@ impl Default for Config {
         Self {
             source: String::new(),
             target: String::new(),
-            infer_schema: true,
+            all_text: false,
             schema_file: None,
             batch_size: 1_000, // Reduced from 10k to 1k for better memory usage with transactions
             preview: None,
@@ -123,7 +124,7 @@ mod tests {
     fn test_default_config() {
         let config = Config::default();
         assert_eq!(config.batch_size, 1_000);
-        assert!(config.infer_schema);
+        assert!(!config.all_text);
         assert!(!config.dry_run);
         assert!(!config.skip_existing);
         assert!(!config.truncate);

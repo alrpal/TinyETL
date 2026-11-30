@@ -180,11 +180,19 @@ impl TransferEngine {
 
     async fn run(
         config: &Config,
-        mut source: Box<dyn Source>,
+        source: Box<dyn Source>,
         target: &mut dyn Target,
         progress: &mut Progress,
     ) -> Result<TransferStats> {
         let start_time = Instant::now();
+
+        // --all-text: every column as text, as read
+        let mut source = if config.all_text {
+            info!("→ All columns as text (no type detection)");
+            Box::new(crate::connectors::all_text::AllTextSource::new(source)) as Box<dyn Source>
+        } else {
+            source
+        };
 
         // Step 1: Connect to source and target
         progress.stage = Stage::SourceConnect;

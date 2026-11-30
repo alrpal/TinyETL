@@ -1,3 +1,4 @@
+pub mod all_text;
 mod arrow_values;
 pub mod avro;
 pub mod compressed;

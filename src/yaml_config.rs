@@ -44,6 +44,7 @@ target: postgres://etl:${DB_PASSWORD:-etl}@localhost/hr#employees
 # source_type: csv                     # when the source has no file extension
 # preview: 10                          # show 10 rows and stop
 # dry_run: true                        # check the source and schema, write nothing
+# all_text: true                       # every column as text, as written (no type detection)
 # log_level: warn                      # info, warn or error
 # summary: json                        # print the result or error as JSON on stdout
 # quiet: true                          # no progress output, only warnings and errors
@@ -73,7 +74,11 @@ pub struct YamlConfig {
     pub target: SourceOrTargetConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_size: Option<usize>,
+    /// Every column as text, as written (`--all-text`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_text: Option<bool>,
+    /// Older spelling: `infer_schema: false` is `all_text: true`
+    #[serde(default, skip_serializing)]
     pub infer_schema: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_file: Option<String>,
@@ -179,7 +184,8 @@ impl YamlConfig {
                 options: config.target_options,
             },
             batch_size: Some(config.batch_size).filter(|b| *b != DEFAULT_BATCH_SIZE),
-            infer_schema: Some(config.infer_schema).filter(|i| !i),
+            all_text: Some(config.all_text).filter(|a| *a),
+            infer_schema: None,
             schema_file: config.schema_file,
             preview: config.preview,
             dry_run: Some(config.dry_run).filter(|d| *d),
@@ -216,6 +222,14 @@ impl YamlConfig {
         }
         let batch_size = pick("batch_size", self.batch_size, old.batch_size)?;
         let infer_schema = pick("infer_schema", self.infer_schema, old.infer_schema)?;
+        let all_text = match (self.all_text, infer_schema) {
+            (Some(_), Some(_)) => {
+                return Err("set 'all_text' only ('infer_schema' is its older spelling)".into())
+            }
+            (Some(all_text), None) => all_text,
+            (None, Some(infer)) => !infer,
+            (None, None) => false,
+        };
         let schema_file = pick("schema_file", self.schema_file, old.schema_file)?;
         let preview = pick("preview", self.preview, old.preview)?;
         let dry_run = pick("dry_run", self.dry_run, old.dry_run)?;
@@ -251,7 +265,7 @@ impl YamlConfig {
         Ok(Config {
             source: substitute_env_vars(&self.source.uri)?,
             target: substitute_env_vars(&self.target.uri)?,
-            infer_schema: infer_schema.unwrap_or(true),
+            all_text,
             schema_file: schema_file.map(|f| substitute_env_vars(&f)).transpose()?,
             batch_size: batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
             preview,
@@ -439,12 +453,32 @@ mod tests {
     }
 
     #[test]
+    fn test_all_text_and_its_older_spelling() {
+        let all_text = |extra: &str| load(&format!("source: a.csv\ntarget: b.db\n{}", extra));
+        assert!(all_text("all_text: true\n").unwrap().all_text);
+        assert!(all_text("infer_schema: false\n").unwrap().all_text);
+        assert!(!all_text("infer_schema: true\n").unwrap().all_text);
+        assert!(
+            all_text("options:\n  infer_schema: false\n")
+                .unwrap()
+                .all_text
+        );
+        assert!(all_text("all_text: true\ninfer_schema: false\n")
+            .unwrap_err()
+            .contains("all_text"));
+        let config = all_text("all_text: true\n").unwrap();
+        let yaml = YamlConfig::from_config(config).to_yaml_string().unwrap();
+        assert!(yaml.contains("all_text: true"), "{}", yaml);
+        assert!(!yaml.contains("infer_schema"), "{}", yaml);
+    }
+
+    #[test]
     fn test_minimal_job() {
         let config = load("source: data.csv\ntarget: out.db\n").unwrap();
         assert_eq!(config.source, "data.csv");
         assert_eq!(config.target, "out.db");
         assert_eq!(config.batch_size, DEFAULT_BATCH_SIZE);
-        assert!(config.infer_schema);
+        assert!(!config.all_text);
         assert_eq!(config.transform, TransformConfig::None);
     }
 
