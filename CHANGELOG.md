@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.13.0] - 2026-11-30
+## [Unreleased]
+
+## [0.13.0] - 2026-12-01
 
 ### Added
 - **`--summary json`** (YAML `summary: json`): one line of JSON on stdout when the run ends: status, rows read / written / filtered, the target table, its columns and types, and the duration. A failed run prints `status: "error"` with the stage that failed (`config`, `source_connect`, `read`, `validate`, `write`, ...) and the error. Logs move to stderr, so stdout holds only the result (README, Scripting: Summary and Exit Codes)
@@ -385,6 +387,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Environment variable support for secrets
 - Data transformation capabilities
 
+[Unreleased]: https://github.com/alrpal/TinyETL/compare/v0.13.0...HEAD
 [0.13.0]: https://github.com/alrpal/TinyETL/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/alrpal/TinyETL/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/alrpal/TinyETL/compare/v0.11.1...v0.12.0
