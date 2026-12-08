@@ -8,6 +8,7 @@ pub mod csv;
 mod db_contract;
 pub mod duckdb;
 pub mod excel;
+mod ident;
 pub mod json;
 pub mod lineage;
 pub mod mssql;

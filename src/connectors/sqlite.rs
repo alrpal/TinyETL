@@ -1,3 +1,4 @@
+use super::ident::double_quoted;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use rust_decimal::Decimal;
@@ -99,7 +100,7 @@ impl SqliteSource {
     fn select_sql(&self) -> String {
         match &self.query {
             Some(query) => query.clone(),
-            None => format!("SELECT * FROM \"{}\"", self.table_name),
+            None => format!("SELECT * FROM {}", double_quoted(&self.table_name)),
         }
     }
 
@@ -235,8 +236,8 @@ impl Source for SqliteSource {
 
         // Get table info for column definitions
         let table_info = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "PRAGMA table_info(\"{}\")",
-            self.table_name
+            "PRAGMA table_info({})",
+            double_quoted(&self.table_name)
         )))
         .fetch_all(pool)
         .await?;
@@ -268,8 +269,9 @@ impl Source for SqliteSource {
             .collect();
         if !json_columns.is_empty() || !untyped.is_empty() {
             let sample: Vec<Row> = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT * FROM \"{}\" LIMIT {}",
-                self.table_name, sample_size
+                "SELECT * FROM {} LIMIT {}",
+                double_quoted(&self.table_name),
+                sample_size
             )))
             .fetch_all(pool)
             .await?
@@ -309,8 +311,8 @@ impl Source for SqliteSource {
 
         // Get estimated row count
         let count_result = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT COUNT(*) as count FROM \"{}\"",
-            self.table_name
+            "SELECT COUNT(*) as count FROM {}",
+            double_quoted(&self.table_name)
         )))
         .fetch_one(pool)
         .await?;
@@ -414,12 +416,13 @@ impl SqliteTarget {
             TinyEtlError::DataTransfer(format!("Failed to start a transaction: {}", e))
         })?;
         if let Some(table) = self.truncate_table.take() {
-            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM \"{}\"", table)))
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| {
-                    TinyEtlError::DataTransfer(format!("Failed to truncate table: {}", e))
-                })?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {}",
+                double_quoted(&table)
+            )))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| TinyEtlError::DataTransfer(format!("Failed to truncate table: {}", e)))?;
         }
         self.tx = Some(Mutex::new(tx));
         Ok(())
@@ -536,14 +539,14 @@ impl Target for SqliteTarget {
             .map(|col| {
                 let sqlite_type = self.map_data_type_to_sqlite(&col.data_type);
                 let nullable = if col.nullable { "" } else { " NOT NULL" };
-                format!("\"{}\" {}{}", col.name, sqlite_type, nullable)
+                format!("{} {}{}", double_quoted(&col.name), sqlite_type, nullable)
             })
             .collect();
 
         // Use CREATE TABLE IF NOT EXISTS to support append-first philosophy
         let create_sql = format!(
-            "CREATE TABLE IF NOT EXISTS \"{}\" ({})",
-            actual_table_name,
+            "CREATE TABLE IF NOT EXISTS {} ({})",
+            double_quoted(&actual_table_name),
             column_definitions.join(", ")
         );
 
@@ -593,8 +596,7 @@ impl Target for SqliteTarget {
         let columns = self.columns.clone();
 
         // Quote column names to handle reserved keywords
-        let quoted_columns: Vec<String> =
-            columns.iter().map(|col| format!("\"{}\"", col)).collect();
+        let quoted_columns: Vec<String> = columns.iter().map(|col| double_quoted(col)).collect();
 
         // SQLite has a limit of ~999 variables, so we need to chunk our inserts
         // Calculate max rows per chunk based on column count
@@ -612,8 +614,8 @@ impl Target for SqliteTarget {
                 .collect();
 
             let insert_sql = format!(
-                "INSERT INTO \"{}\" ({}) VALUES {}",
-                self.table_name,
+                "INSERT INTO {} ({}) VALUES {}",
+                double_quoted(&self.table_name),
                 quoted_columns.join(", "),
                 value_groups.join(", ")
             );
@@ -762,6 +764,61 @@ mod tests {
         let mut source = SqliteSource::new(&format!("{}#t", path.display())).unwrap();
         source.connect().await.unwrap();
         source.infer_schema(1000).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_hostile_column_names_stay_names() {
+        // Column names come from the input file: a quote in one must not end the identifier
+        // and run the rest as SQL (here: drop another table and commit past the rollback)
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::query("CREATE TABLE customers (id INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let hostile = "x\" INT); DROP TABLE customers; COMMIT; --";
+        let schema = Schema {
+            columns: ["id", hostile]
+                .iter()
+                .map(|name| SchemaColumn {
+                    name: name.to_string(),
+                    data_type: DataType::String,
+                    nullable: true,
+                })
+                .collect(),
+            estimated_rows: None,
+            primary_key_candidate: None,
+        };
+        let row: Row = [("id", "1"), (hostile, "2")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+            .collect();
+        let url = format!("{}#t", path.display());
+        let mut target = SqliteTarget::new(&url).unwrap();
+        target.connect().await.unwrap();
+        target.create_table("t", &schema).await.unwrap();
+        target.write_batch(&[row]).await.unwrap();
+        target.finalize().await.unwrap();
+
+        let mut source = SqliteSource::new(&format!("{}#customers", path.display())).unwrap();
+        source.connect().await.unwrap();
+        source
+            .infer_schema(10)
+            .await
+            .expect("customers was dropped");
+        let mut source = SqliteSource::new(&url).unwrap();
+        source.connect().await.unwrap();
+        let read = source.infer_schema(10).await.unwrap();
+        assert_eq!(read.columns[1].name, hostile);
     }
 
     #[tokio::test]

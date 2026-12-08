@@ -42,7 +42,9 @@ impl HttpProtocol {
     ) -> Result<NamedTempFile> {
         let client = reqwest::Client::new();
 
-        info!("Downloading from HTTP URL: {}", url);
+        // The URL may carry a password (user:pass@host, or one injected from TINYETL_SECRET_*)
+        let shown_url = crate::secrets::redact_url(url.as_str());
+        info!("Downloading from HTTP URL: {}", shown_url);
 
         // Build the request with optional headers and authentication
         let mut request = client.get(url.as_str());
@@ -71,16 +73,20 @@ impl HttpProtocol {
             request = request.bearer_auth(token);
         }
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| TinyEtlError::Connection(format!("Failed to fetch URL {}: {}", url, e)))?;
+        let response = request.send().await.map_err(|e| {
+            // without_url: reqwest's message repeats the URL, query string included
+            TinyEtlError::Connection(format!(
+                "Failed to fetch URL {}: {}",
+                shown_url,
+                e.without_url()
+            ))
+        })?;
 
         if !response.status().is_success() {
             return Err(TinyEtlError::Connection(format!(
                 "HTTP request failed with status {}: {}",
                 response.status(),
-                url
+                shown_url
             )));
         }
 

@@ -1,3 +1,4 @@
+use super::ident::bracketed;
 use async_trait::async_trait;
 use chrono::{NaiveDateTime, TimeZone, Utc};
 use futures_util::stream::TryStreamExt;
@@ -362,7 +363,7 @@ impl MssqlSource {
                 self.source_types
                     .iter()
                     .map(|(name, sql_type)| {
-                        let quoted = format!("[{}]", name.replace(']', "]]"));
+                        let quoted = bracketed(name);
                         match sql_type.as_str() {
                             "money" => format!("CAST({} AS DECIMAL(19,4)) AS {}", quoted, quoted),
                             "smallmoney" => {
@@ -569,7 +570,7 @@ impl MssqlTarget {
         if let Some(table) = table {
             // DELETE rather than TRUNCATE: it needs only DELETE permission, not ALTER
             client
-                .execute(format!("DELETE FROM [{}]", table.replace(']', "]]")), &[])
+                .execute(format!("DELETE FROM {}", bracketed(&table)), &[])
                 .await
                 .map_err(|e| {
                     TinyEtlError::DataTransfer(format!("Failed to truncate table: {}", e))
@@ -782,15 +783,20 @@ impl Target for MssqlTarget {
         for column in &schema.columns {
             let sql_type = Self::sql_type_from_data_type(&column.data_type);
             let nullable = if column.nullable { "NULL" } else { "NOT NULL" };
-            columns_sql.push(format!("[{}] {} {}", column.name, sql_type, nullable));
+            columns_sql.push(format!(
+                "{} {} {}",
+                bracketed(&column.name),
+                sql_type,
+                nullable
+            ));
         }
 
         // SQL Server doesn't have CREATE TABLE IF NOT EXISTS, so we use IF NOT EXISTS wrapper
         let create_table_sql = format!(
             "IF NOT EXISTS (SELECT * FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = '{}') \
-             BEGIN CREATE TABLE [{}] ({}) END",
+             BEGIN CREATE TABLE {} ({}) END",
             table_name.replace("'", "''"), // Escape single quotes
-            table_name,
+            bracketed(table_name),
             columns_sql.join(", ")
         );
 
@@ -821,11 +827,7 @@ impl Target for MssqlTarget {
             .ok_or_else(|| TinyEtlError::DataTransfer("Schema not set".to_string()))?;
 
         // Build column names
-        let column_names: Vec<String> = schema
-            .columns
-            .iter()
-            .map(|c| format!("[{}]", c.name))
-            .collect();
+        let column_names: Vec<String> = schema.columns.iter().map(|c| bracketed(&c.name)).collect();
 
         let mut total_written = 0;
 

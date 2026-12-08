@@ -1,3 +1,4 @@
+use super::ident::backticked;
 use async_trait::async_trait;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use futures_util::StreamExt;
@@ -58,7 +59,7 @@ impl MysqlSource {
     fn select_sql(&self) -> String {
         match &self.query {
             Some(query) => query.clone(),
-            None => format!("SELECT * FROM `{}`", self.table_name),
+            None => format!("SELECT * FROM {}", backticked(&self.table_name)),
         }
     }
 
@@ -342,7 +343,7 @@ impl Source for MysqlSource {
             Ok(count) if count > 0 => Ok(Some(count as usize)),
             _ => {
                 // Fallback to exact count if estimate fails
-                let exact_query = format!("SELECT COUNT(*) FROM `{}`", self.table_name);
+                let exact_query = format!("SELECT COUNT(*) FROM {}", backticked(&self.table_name));
                 match sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(exact_query.as_str()))
                     .fetch_one(pool)
                     .await
@@ -506,12 +507,13 @@ impl MysqlTarget {
         if let Some(table) = self.truncate_table.take() {
             // DELETE, not TRUNCATE: TRUNCATE commits implicitly in MySQL, so a failed load
             // couldn't be rolled back
-            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM `{}`", table)))
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| {
-                    TinyEtlError::DataTransfer(format!("Failed to truncate table: {}", e))
-                })?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {}",
+                backticked(&table)
+            )))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| TinyEtlError::DataTransfer(format!("Failed to truncate table: {}", e)))?;
         }
         self.tx = Some(Mutex::new(tx));
         Ok(())
@@ -532,7 +534,7 @@ impl MysqlTarget {
         // Build the base INSERT statement with multiple VALUES clauses
         let column_names = columns
             .iter()
-            .map(|c| format!("`{}`", c))
+            .map(|c| backticked(c))
             .collect::<Vec<_>>()
             .join(", ");
 
@@ -547,8 +549,10 @@ impl MysqlTarget {
             .join(", ");
 
         let insert_sql = format!(
-            "INSERT INTO `{}` ({}) VALUES {}",
-            table_name, column_names, values_placeholders
+            "INSERT INTO {} ({}) VALUES {}",
+            backticked(table_name),
+            column_names,
+            values_placeholders
         );
 
         // Build the query with all parameter bindings
@@ -623,12 +627,17 @@ impl Target for MysqlTarget {
         for column in &schema.columns {
             let mysql_type = self.map_data_type_to_mysql(&column.data_type);
             let nullable = if column.nullable { "" } else { " NOT NULL" };
-            columns.push(format!("`{}` {}{}", column.name, mysql_type, nullable));
+            columns.push(format!(
+                "{} {}{}",
+                backticked(&column.name),
+                mysql_type,
+                nullable
+            ));
         }
 
         let create_sql = format!(
-            "CREATE TABLE IF NOT EXISTS `{}` ({})",
-            actual_table_name,
+            "CREATE TABLE IF NOT EXISTS {} ({})",
+            backticked(&actual_table_name),
             columns.join(", ")
         );
 
@@ -747,8 +756,8 @@ impl Target for MysqlTarget {
             self.created_table = false;
             let pool = self.get_pool().await?;
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DROP TABLE IF EXISTS `{}`",
-                self.table_name
+                "DROP TABLE IF EXISTS {}",
+                backticked(&self.table_name)
             )))
             .execute(pool)
             .await
@@ -1112,14 +1121,12 @@ mod tests {
 
     #[test]
     fn test_sql_injection_prevention() {
-        // Test that table and column names are properly escaped
-        let table_name = "users; DROP TABLE important; --";
-        let escaped_table = format!("`{}`", table_name);
-        assert_eq!(escaped_table, "`users; DROP TABLE important; --`");
-
-        // The backticks help prevent SQL injection
-        assert!(escaped_table.starts_with('`'));
-        assert!(escaped_table.ends_with('`'));
+        // A backtick in a name is doubled, so the name cannot end the identifier
+        let table_name = "users` (id INT); DROP TABLE important; --";
+        assert_eq!(
+            backticked(table_name),
+            "`users`` (id INT); DROP TABLE important; --`"
+        );
     }
 
     #[test]

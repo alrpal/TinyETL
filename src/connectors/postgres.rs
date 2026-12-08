@@ -1,3 +1,4 @@
+use super::ident::double_quoted;
 use async_trait::async_trait;
 use chrono::TimeZone;
 use futures_util::StreamExt;
@@ -732,7 +733,7 @@ impl PostgresTarget {
                     Self::column_type(&col.data_type, self.cratedb).to_string()
                 };
                 let nullable = if col.nullable { "" } else { " NOT NULL" };
-                format!("\"{}\" {}{}", col.name, col_type, nullable)
+                format!("{} {}{}", double_quoted(&col.name), col_type, nullable)
             })
             .collect();
         let create_sql = format!(
@@ -889,7 +890,7 @@ impl PostgresTarget {
 /// Quote a table name for SQL; `schema.table` becomes `"schema"."table"`
 fn qualified(name: &str) -> String {
     name.split('.')
-        .map(|part| format!("\"{}\"", part.replace('"', "\"\"")))
+        .map(double_quoted)
         .collect::<Vec<_>>()
         .join(".")
 }
@@ -970,7 +971,7 @@ impl Target for PostgresTarget {
         let column_names: Vec<String> = schema
             .columns
             .iter()
-            .map(|c| format!("\"{}\"", c.name))
+            .map(|c| double_quoted(&c.name))
             .collect();
 
         // CrateDB OBJECT and ARRAY columns take JSON text, an array wrapped in an object

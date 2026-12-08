@@ -1,3 +1,4 @@
+use super::ident::double_quoted;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use duckdb::{
@@ -155,7 +156,7 @@ impl DuckdbSource {
     fn select_sql(&self) -> String {
         match &self.query {
             Some(query) => query.clone(),
-            None => format!("SELECT * FROM \"{}\"", self.table_name),
+            None => format!("SELECT * FROM {}", double_quoted(&self.table_name)),
         }
     }
 
@@ -430,7 +431,7 @@ impl Source for DuckdbSource {
         // Column names and types; DESCRIBE works for a query's result too, without running it
         let query = match &self.query {
             Some(query) => format!("DESCRIBE {}", query),
-            None => format!("DESCRIBE \"{}\"", self.table_name),
+            None => format!("DESCRIBE {}", double_quoted(&self.table_name)),
         };
         let mut stmt = conn.prepare(&query).map_err(|e| match &self.query {
             Some(_) => TinyEtlError::DataTransfer(format!("Failed to run the query: {}", e)),
@@ -473,7 +474,7 @@ impl Source for DuckdbSource {
         let estimated_rows = if self.query.is_some() {
             None
         } else {
-            let count_query = format!("SELECT COUNT(*) FROM \"{}\"", self.table_name);
+            let count_query = format!("SELECT COUNT(*) FROM {}", double_quoted(&self.table_name));
             let count: i64 = conn
                 .query_row(&count_query, [], |row| row.get(0))
                 .map_err(|e| TinyEtlError::DataTransfer(format!("Failed to count rows: {}", e)))?;
@@ -510,7 +511,7 @@ impl Source for DuckdbSource {
         }
         if let Some(conn) = &self.connection {
             let conn = conn.lock().unwrap();
-            let count_query = format!("SELECT COUNT(*) FROM \"{}\"", self.table_name);
+            let count_query = format!("SELECT COUNT(*) FROM {}", double_quoted(&self.table_name));
             let count: i64 = conn
                 .query_row(&count_query, [], |row| row.get(0))
                 .map_err(|e| TinyEtlError::DataTransfer(format!("Failed to count rows: {}", e)))?;
@@ -565,7 +566,7 @@ impl DuckdbTarget {
             TinyEtlError::DataTransfer(format!("Failed to start a transaction: {}", e))
         })?;
         if let Some(table) = self.truncate_table.take() {
-            conn.execute(&format!("DELETE FROM \"{}\"", table), [])
+            conn.execute(&format!("DELETE FROM {}", double_quoted(&table)), [])
                 .map_err(|e| {
                     TinyEtlError::DataTransfer(format!("Failed to truncate table: {}", e))
                 })?;
@@ -691,14 +692,14 @@ impl Target for DuckdbTarget {
             .map(|col| {
                 let duckdb_type = self.map_data_type_to_duckdb(&col.data_type);
                 let nullable = if col.nullable { "" } else { " NOT NULL" };
-                format!("\"{}\" {}{}", col.name, duckdb_type, nullable)
+                format!("{} {}{}", double_quoted(&col.name), duckdb_type, nullable)
             })
             .collect();
 
         // Use CREATE TABLE IF NOT EXISTS to support append-first philosophy
         let create_sql = format!(
-            "CREATE TABLE IF NOT EXISTS \"{}\" ({})",
-            actual_table_name,
+            "CREATE TABLE IF NOT EXISTS {} ({})",
+            double_quoted(&actual_table_name),
             column_definitions.join(", ")
         );
 
@@ -744,9 +745,9 @@ impl Target for DuckdbTarget {
             }
             for column in &missing {
                 let sql = format!(
-                    "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {}",
-                    actual_table_name,
-                    column.name,
+                    "ALTER TABLE {} ADD COLUMN {} {}",
+                    double_quoted(&actual_table_name),
+                    double_quoted(&column.name),
                     self.map_data_type_to_duckdb(&column.data_type)
                 );
                 conn.execute(&sql, []).map_err(|e| {
@@ -949,6 +950,41 @@ mod tests {
         source.reset().await.unwrap();
         let rows = source.read_batch(100).await.unwrap();
         (schema.columns.into_iter().map(|c| c.name).collect(), rows)
+    }
+
+    #[tokio::test]
+    async fn test_hostile_column_names_stay_names() {
+        // Column names come from the input file: a quote in one must not end the identifier
+        // and run the rest as SQL, in CREATE TABLE or in ALTER TABLE ADD COLUMN
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("written.txt");
+        let hostile = format!(
+            "x\" BIGINT); COPY (SELECT 1 AS m) TO '{}' (FORMAT CSV); COMMIT; --",
+            marker.display()
+        );
+        let url = format!("{}#t", dir.path().join("h.duckdb").display());
+        append(
+            &url,
+            &["id", &hostile],
+            text_row(&[("id", "1"), (&hostile, "2")]),
+            false,
+        )
+        .await
+        .unwrap();
+        let added = format!("{}2", hostile);
+        append(
+            &url,
+            &["id", &added],
+            text_row(&[("id", "3"), (&added, "4")]),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(!marker.exists(), "SQL from a column name ran");
+        let (columns, rows) = read_table(&url).await;
+        assert_eq!(columns, ["id".to_string(), hostile.clone(), added.clone()]);
+        assert_eq!(rows[0][&hostile], Value::String("2".to_string()));
+        assert_eq!(rows[1][&added], Value::String("4".to_string()));
     }
 
     #[tokio::test]

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-08
+
+### Security
+- **Column and table names are escaped in SQL.** The SQLite, DuckDB, PostgreSQL, MySQL and SQL Server targets wrapped names in quotes without doubling a quote inside them, so a column name from the input (CSV header, JSON key, Excel header, Parquet/Avro field) could end the identifier and run SQL in the target database: with SQLite and DuckDB, statements such as `DROP TABLE ...; COMMIT;` (past the load's rollback) or DuckDB `COPY ... TO` (writing a file). Every name now goes through one quoting function that doubles the quote character (`"` → `""`, `` ` `` → ` `` `, `]` → `]]`); such a name is loaded as an ordinary column name. Reported by [@kta1kri](https://github.com/kta1kri)
+- **HTTP source URLs are redacted in logs and errors.** A password in an `http(s)://user:password@host` source URL (including one injected from `TINYETL_SECRET_<id>` by `--source-secret-id`) was printed in the "Downloading from HTTP URL" log line and in fetch errors; it now shows as `***`, as elsewhere. Reported by [@kta1kri](https://github.com/kta1kri)
+
 ## [0.13.0] - 2026-12-01
 
 ### Added
@@ -387,7 +393,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Environment variable support for secrets
 - Data transformation capabilities
 
-[Unreleased]: https://github.com/alrpal/TinyETL/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/alrpal/TinyETL/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/alrpal/TinyETL/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/alrpal/TinyETL/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/alrpal/TinyETL/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/alrpal/TinyETL/compare/v0.11.1...v0.12.0

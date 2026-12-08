@@ -75,8 +75,13 @@ pub fn create_protocol(url: &str) -> Result<Box<dyn Protocol>> {
         return Ok(Box::new(file::FileProtocol::new()));
     }
 
-    let parsed_url = Url::parse(url)
-        .map_err(|e| TinyEtlError::Configuration(format!("Invalid URL '{}': {}", url, e)))?;
+    let parsed_url = Url::parse(url).map_err(|e| {
+        TinyEtlError::Configuration(format!(
+            "Invalid URL '{}': {}",
+            crate::secrets::redact_url(url),
+            e
+        ))
+    })?;
 
     match parsed_url.scheme() {
         "file" => Ok(Box::new(file::FileProtocol::new())),
@@ -104,8 +109,13 @@ pub async fn create_source_from_url_with_type(
 ) -> Result<Box<dyn Source>> {
     let protocol = create_protocol(url)?;
     let parsed_url = if url.contains("://") {
-        Url::parse(url)
-            .map_err(|e| TinyEtlError::Configuration(format!("Invalid URL '{}': {}", url, e)))?
+        Url::parse(url).map_err(|e| {
+            TinyEtlError::Configuration(format!(
+                "Invalid URL '{}': {}",
+                crate::secrets::redact_url(url),
+                e
+            ))
+        })?
     } else {
         // For backward compatibility with simple file paths
         Url::parse(&format!("file://{}", url)).map_err(|e| {
@@ -131,8 +141,13 @@ pub async fn create_target_from_url_with_options(
 ) -> Result<Box<dyn Target>> {
     let protocol = create_protocol(url)?;
     let parsed_url = if url.contains("://") {
-        Url::parse(url)
-            .map_err(|e| TinyEtlError::Configuration(format!("Invalid URL '{}': {}", url, e)))?
+        Url::parse(url).map_err(|e| {
+            TinyEtlError::Configuration(format!(
+                "Invalid URL '{}': {}",
+                crate::secrets::redact_url(url),
+                e
+            ))
+        })?
     } else {
         // For backward compatibility with simple file paths
         Url::parse(&format!("file://{}", url)).map_err(|e| {
